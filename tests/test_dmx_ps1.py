@@ -752,33 +752,33 @@ def _with_acl(shared, central=""):
                    encoding="utf-8")
 
 
-def test_check_ntlm_runs_the_relay_against_this_machine(ready):
+def test_check_signin_runs_the_relay_against_this_machine(ready):
     shared, local, env = ready
     _relay_stub(shared, 0)
     _with_acl(shared)
-    r = run(shared, local, "check-ntlm", env=env)
+    r = run(shared, local, "check-signin", env=env)
     assert r.returncode == 0, r.stdout + r.stderr
     host = os.environ["COMPUTERNAME"]
-    assert f"-WhoAmI -Url http://{host}:8765/marketing/mcp" in text(r)   # the first world served: access = "acl"
+    assert f"-WhoAmI -Server {host} -World marketing" in text(r)   # the first world served: access = "acl"
+    assert "-Url" not in text(r)
 
 
-def test_check_ntlm_uses_https_and_the_port_of_the_central_table(ready):
-    shared, local, env = ready
-    _relay_stub(shared, 0)
-    _with_acl(shared, "\n[central]\nport = 9443\ncertfile = 'c.pem'\nkeyfile = 'k.pem'\n")
-    r = run(shared, local, "check-ntlm", env=env)
-    assert f"-Url https://{os.environ['COMPUTERNAME']}:9443/marketing/mcp" in text(r)
-
-
-def test_check_ntlm_without_an_acl_world_tries_projects(ready):
+def test_check_ntlm_is_gone(ready):
     shared, local, env = ready
     _relay_stub(shared, 0)
     r = run(shared, local, "check-ntlm", env=env)
-    assert "/projects/mcp" in text(r)
+    assert r.returncode != 0
 
 
-def test_check_ntlm_fails_when_the_relay_fails(ready):
+def test_check_signin_without_an_acl_world_tries_projects(ready):
+    shared, local, env = ready
+    _relay_stub(shared, 0)
+    r = run(shared, local, "check-signin", env=env)
+    assert "-World projects" in text(r)
+
+
+def test_check_signin_fails_when_the_relay_fails(ready):
     shared, local, env = ready
     _relay_stub(shared, 1)
-    r = run(shared, local, "check-ntlm", env=env)
+    r = run(shared, local, "check-signin", env=env)
     assert r.returncode == 1, r.stdout + r.stderr

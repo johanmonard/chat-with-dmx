@@ -404,15 +404,23 @@ launchers' logs of the world stay in `worlds\offers\logs\` (not in the shared `l
 ## 7. Central server (VM)
 
 On the VM (`dmx-ws-vm01`) one process, `dmx-docs serve-all`, answers for every world with
-`access = "acl"` at `http://dmx-ws-vm01:8765/<world>/mcp`. Each person signs in with their own
-Windows account (NTLM) and sees only what the file server lets them read (section "Per-person
-access"). Employees do not install Python or an index: they install one extension per world in
-Claude Desktop, and the extension (`relay\dmx-relay.ps1`) talks to the server.
+`access = "acl"` on a named pipe, one pipe per world: `\\dmx-ws-vm01\pipe\dmx-docs-<world>`. The pipe is
+reached over Windows file sharing (SMB), so no extra port, certificate or firewall rule is needed. Windows signs
+each person in with their own domain account (Kerberos, chosen by Windows) and the server sees only what the file
+server lets that person read (section "Per-person access"). Employees do not install Python or an index: they
+install one extension per world in Claude Desktop, and the extension (`relay\dmx-relay.ps1`) talks to the pipe.
 
-Settings go in a `[central]` table of `config.toml` (all optional): `port` (8765), `admin_port` (8766),
-`workers` (4), `busy_seconds` (30: a call that waits longer for a worker gets "busy"), `caller_cache_seconds`
-(300: how long a signed-in caller and their access are kept), `certfile` and `keyfile` (HTTPS when both are
-set). `config.example.toml` shows them, with the `[search]` settings `ivf_min_rows`, `ivf_lists` and `ivf_nprobe`.
+Settings go in a `[central]` table of `config.toml` (all optional): `max_connections` (50 per world),
+`first_line_seconds` (30: a connection that sends nothing for this long is closed), `admin_port` (8766: the
+loopback port `dmx.ps1 pull` uses to pause and resume a world), `workers` (4), `busy_seconds` (30: a call that
+waits longer for a worker gets "busy") and `caller_cache_seconds` (300: after this long a connection is signed
+in again, on the same pipe, before its next tool call). The old keys `port`, `certfile` and `keyfile` are ignored
+with a warning. `config.example.toml` shows them, with the `[search]` settings `ivf_min_rows`, `ivf_lists` and
+`ivf_nprobe`.
+
+Verified on 2026-11-30: a colleague's PC (not an administrator) reached a test pipe on `dmx-ws-vm01` over file
+sharing, and the server saw their account (Kerberos) and all their groups. No firewall rule, certificate, NTLM or
+Kerberos setting was needed.
 
 1. **Machine environment variable.** The VM keeps the index on its data disk, not on `C:`:
    `setx DMX_RAG_LOCAL J:\chatwithdmx /M` (an administrator prompt). It must be a machine variable (`/M`) and
@@ -421,8 +429,8 @@ set). `config.example.toml` shows them, with the `[search]` settings `ivf_min_ro
    or restart the VM.
    Run launcher 1, then launcher 5 for each world, so that the local copies exist.
 2. **Start at boot.** A scheduled task "at startup" runs launcher 9 under the domain account
-   `ROTZINGERAG\dmx.datahub`, whether it is logged on or not. IT must give that
-   account the right "Log on as a batch job" on the VM, for this and the other tasks that run without a user logged on.
+   `ROTZINGERAG\dmx.datahub`, whether it is logged on or not. `dmx.datahub` is a local administrator of the VM
+   through the group `G_DMX_LAdmin_DMX-ws-vm01`, so nobody has to request the right "Log on as a batch job" for it.
    Do not create this task with `schtasks /Create`: its defaults stop a task after 72 hours and nothing restarts it
    after a crash. In an administrator PowerShell on the VM (the password is typed in the prompt):
    ```
@@ -435,10 +443,9 @@ set). `config.example.toml` shows them, with the `[search]` settings `ivf_min_ro
    go with `-Argument` of `New-ScheduledTaskAction`.
    Afterwards check the task's settings on the VM (Task Scheduler, tab Settings): no time limit, restart every
    minute on failure (999 times), and the task is not stopped when it runs longer than expected.
-3. **Firewall.** Open the server's port, for the domain network only:
-   `New-NetFirewallRule -DisplayName "dmx central" -Direction Inbound -Protocol TCP -LocalPort 8765 -Action Allow -Profile Domain`
-   Only 8765 is opened. The admin listener (`127.0.0.1:8766`, pause and resume of a world while it is
-   updated) listens on the VM itself only and needs no rule.
+3. **Optional: encrypt the file sharing.** A VM administrator can run `Set-SmbServerConfiguration -EncryptData $true`
+   on the VM. It applies to every share of the VM, including `j$`, and clients without SMB 3 are refused.
+   Do it only if IT wants the pipe traffic encrypted.
 4. **Nightly updates.** A GPU machine updates the worlds with launcher 7 (section 6). On the VM, one task per
    world copies the new index: it runs the script directly, not launcher 5 (launchers 5 and 7 end with `pause`,
    which would keep an unattended task waiting for a key press for ever and block the following nights).
@@ -448,34 +455,37 @@ set). `config.example.toml` shows them, with the `[search]` settings `ivf_min_ro
    A daily task runs launcher 8 (`permissions`, section 6) to refresh who may read what; launchers 8 and 9
    are safe unattended. Use UNC paths, as in section 6. `pull` pauses that world on the central server
    (the others keep answering; this one says it is being updated), copies the new index, then reopens it.
-5. **The five-minute sign-in test.** From a PC (not the VM), as yourself:
-   `powershell -ExecutionPolicy Bypass -File dmx-relay.ps1 -WhoAmI -Url http://dmx-ws-vm01:8765/projects/mcp`
-   The answer must show your `ROTZINGERAG\name` and a group count. On the VM,
-   `dmx.ps1 check-ntlm` runs the same test against the server's own name (HTTPS when `certfile` is set).
+5. **The five-minute sign-in test.** On the VM, `dmx.ps1 check-signin` asks the server's own pipe who you are.
+   From a PC (not the VM), as yourself:
+   `powershell -ExecutionPolicy Bypass -File dmx-relay.ps1 -WhoAmI -World projects`
+   The answer must show your `ROTZINGERAG\name` and a group count.
 6. **The extensions.** Run `scripts\build_extensions.py` with the python of the environment
    (`C:\dmx-rag\venv\Scripts\python.exe`, or `%DMX_RAG_LOCAL%\venv\Scripts\python.exe` where `DMX_RAG_LOCAL` is set,
    e.g. `J:\chatwithdmx\venv\Scripts\python.exe` on the VM):
    `<that python> scripts\build_extensions.py --config config.toml --out dist` writes
    `dist\dmx-<world>.mcpb`, one per world (open a file in Claude Desktop to install it). Each asks for
-   the server address (default `http://dmx-ws-vm01:8765`) and for `allowed_hosts`, the file servers a
+   the server name (default `dmx-ws-vm01`) and for `allowed_hosts`, the file servers a
    document may be opened from. Enter them exactly as they appear in the document paths
    (`\\NAME\share`), e.g. `DMX-FS01,DMX-FS01.rotzingerag.local`; any other server is refused.
 
 Things to know:
 
 * **One message at a time.** The relay handles one message at a time, so a slow call delays the next one of the same user.
-* **Domain accounts only.** Only `ROTZINGERAG` domain accounts can sign in. A local account of the VM is refused.
-* **No reverse proxy** in front of the server. NTLM ties the sign-in to one TCP connection, which a proxy breaks.
-* **NTLMv2 only.** Check with IT that the VM and the PCs use NTLMv2 only (`LmCompatibilityLevel` 5).
-* **HTTP on the LAN.** Without `certfile` and `keyfile` the server runs on plain HTTP and says so at start-up:
-  logins and answers cross the LAN unencrypted. Until IT provides a certificate this must be IT's
-  accepted choice.
+* **Domain accounts only.** Only `ROTZINGERAG` domain accounts can sign in. A local account of the VM is refused
+  ("Your Windows account is not accepted by the dmx server.") and the connection closes.
+* **One account per server.** Windows uses one file-sharing account per server for a PC. A PC that has a share of
+  the VM mapped under another account is served with that account's rights.
+* **Changes are not instant.** Windows reuses a PC's file-sharing sign-in to the VM for its whole duration
+  (typically hours, until it is renewed). A disabled account or a removed group takes effect only when that sign-in
+  is renewed, plus up to `caller_cache_seconds`. A new group applies when Claude Desktop is restarted. For an
+  immediate cut-off, restart `serve-all` (the scheduled task): every connection then signs in again.
+* **Messages for users.** Server not reachable: "The dmx server (dmx-ws-vm01) cannot be reached. Check the network
+  or ask IT." Too many connections: "The dmx server is busy (too many connections). Try again in a minute."
 
 Still to check once on a real PC (these could not be tested during development):
 
 * Install one `.mcpb` in Claude Desktop and confirm it starts. A `.ps1` as the entry point of an extension
   of type "binary" is not verified.
-* Run the `-WhoAmI` test of step 5 from a colleague's PC.
 * Through the relay, open a PDF at a given page and export a picture.
 
 ## Reference
