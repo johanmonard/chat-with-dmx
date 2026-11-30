@@ -292,8 +292,8 @@ def instructions_for(cfg: Config) -> str:
 def build_server(cfg: Config, caller: Caller | None = None, central: bool = False, *,
                  world=None) -> MCPServer:
     """The world's MCP server. Local (stdio): every call answered as `caller` (None: the process's
-    identity). central=True (serve-all): every call answered as the caller of its HTTP request, in the
-    shared worker pool; `world` is the central.World holding this world's tools (made here when None)."""
+    identity). central=True (serve-all): every call answered as the caller of the pipe connection it came
+    in on (one MCP session per connection), in the shared worker pool; `world` is the central.World holding this world's tools (made here when None)."""
     if central:
         from .central import World
         world = world or World(cfg)

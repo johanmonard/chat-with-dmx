@@ -19,6 +19,7 @@ import ctypes
 import functools
 import json
 import logging
+import os
 import threading
 import time
 from ctypes import wintypes
@@ -35,7 +36,9 @@ REFUSED = "Your Windows account is not accepted by the dmx server."
 
 PIPE_PREFIX = "\\\\.\\pipe\\"
 BUFFER_BYTES = 64 * 1024          # pipe buffer each way, and the read chunk
-MAX_LINE_BYTES = 16 * 1024 * 1024  # a longer line from a client closes its connection (exports are 8 MB)
+# A longer line from a client closes its connection. Only lines read from clients are capped: a client sends
+# small requests, while the server's own lines (an 8 MB export marker) are written whatever their length.
+MAX_LINE_BYTES = 1024 * 1024
 CLOSE_WAIT_SECONDS = 3            # closing waits this long for its threads to leave the handle
 
 FILE_FLAG_FIRST_PIPE_INSTANCE = 0x00080000
@@ -130,12 +133,25 @@ def token_identify(admins: list[str], domain_sid: str | None, cache: CallerCache
         try:
             token = win32security.OpenThreadToken(win32api.GetCurrentThread(), win32security.TOKEN_QUERY, True)
         finally:
-            win32security.RevertToSelf()
+            _revert_or_exit()
         try:
             return caller_from_token(token, admins, domain_sid, cache)
         finally:
             token.Close()
     return identify
+
+
+def _revert_or_exit() -> None:
+    """RevertToSelf, or the end of the process: a worker thread must never go back to the pool while it
+    still impersonates a client (the scheduled task restarts the server)."""
+    import win32security
+
+    try:
+        win32security.RevertToSelf()
+    except BaseException as e:
+        # (stream and file handlers flush each record: the line is written before the process ends)
+        log.critical("could not stop impersonating a pipe client (%s): the server stops", type(e).__name__)
+        os._exit(1)
 
 
 class _Pipe:
@@ -331,7 +347,9 @@ class _Pipe:
         if self._inflight:
             log.warning("closing a pipe instance still used by a worker thread")
         self.handle.Close()
-        if not self._inflight:      # else the events are closed when the thread drops the pipe
+        # A thread still in a wait keeps using the events: they are then left open, and pywin32 closes each
+        # handle when its last reference (this pipe object) is garbage collected.
+        if not self._inflight:
             for event in (self._close_event, self._read_event, self._write_event):
                 event.Close()
 
@@ -428,6 +446,7 @@ async def serve_pipe(name: str, handler: Callable[[Connection], Awaitable[None]]
     limiter = anyio.CapacityLimiter(3 * max_connections + 2)
     slots = anyio.Semaphore(max_connections)
     alive = 0
+    full = False      # every connection was in use (logged once, until one is free again)
 
     def create() -> _Pipe:
         # With no instance of ours alive, the name must not be anyone else's: FIRST_PIPE_INSTANCE.
@@ -472,8 +491,14 @@ async def serve_pipe(name: str, handler: Callable[[Connection], Awaitable[None]]
             await drop(pipe)
 
     async def new_instance() -> _Pipe:
-        nonlocal alive
+        nonlocal alive, full
+        if slots.value == 0 and not full:   # logged on the transitions only, never once per client
+            full = True
+            log.warning("%s: all %d connections are in use", name, max_connections)
         await slots.acquire()
+        if full:
+            full = False
+            log.info("%s: a connection is free again", name)
         try:
             pipe = create()
         except BaseException:

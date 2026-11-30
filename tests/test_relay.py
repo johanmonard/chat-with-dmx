@@ -304,6 +304,46 @@ def test_the_pipe_breaking_errors_pending_requests_and_exits(fake_server):
     assert code != 0
 
 
+def cancel(request_id):
+    return {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": request_id, "reason": "x"}}
+
+
+def test_a_cancelled_request_gets_no_error_when_the_pipe_breaks(fake_server):
+    async def handler(conn, fake):
+        for _ in range(3):
+            fake.received.append(await conn.receive_line())   # then the connection closes
+
+    fake = fake_server(handler=handler)
+    p = subprocess.Popen(relay_args(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        p.stdin.write(to_bytes([{"jsonrpc": "2.0", "id": 5, "method": "tools/list"},
+                                {"jsonrpc": "2.0", "id": "six", "method": "tools/list"},
+                                cancel(5)]))
+        p.stdin.flush()   # stdin stays open: the relay notices the pipe itself
+        assert len(fake.wait_received(3, timeout=30)) == 3
+        code = p.wait(timeout=10)
+        out = p.stdout.read()
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+        for f in (p.stdin, p.stdout, p.stderr):
+            f.close()
+    [r] = out_lines(out)   # only the request still awaited
+    assert r["id"] == "six" and r["error"]["message"] == UNREACHABLE
+    assert code != 0
+
+
+def test_stdin_ending_with_only_cancelled_requests_exits_at_once(fake_server):
+    fake = fake_server(lambda req: None)   # never answers
+    started = time.monotonic()
+    p = relay_process([tool_call("export_image", 1), cancel(1)], timeout=60)
+    elapsed = time.monotonic() - started
+    assert p.returncode == 0 and p.stdout == b""
+    assert elapsed < 15   # not the 30 s the relay waits for answers still awaited
+    assert len(fake.wait_received(2)) == 2
+
+
 def test_the_relay_connects_at_identification_level(fake_server):
     import win32api
     import win32security

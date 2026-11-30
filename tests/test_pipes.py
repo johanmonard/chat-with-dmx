@@ -145,13 +145,34 @@ def test_french_text_round_trips():
         c.close()
 
 
-def test_an_8_mb_line_round_trips():
-    line = ("0123456789abcdef" * 64) * (8 * 1024 + 1)   # 8 MB + 1 KB
-    with serving() as s:
+def test_the_server_sends_an_8_mb_line():
+    line = ("0123456789abcdef" * 64) * (8 * 1024 + 1)   # 8 MB + 1 KB: an export marker, server to client
+
+    async def export(conn):
+        while await conn.receive_line() is not None:
+            await conn.send_line(line)
+
+    with serving(export) as s:
         c = Client(s.name)
-        c.send(line)
+        c.send('{"id":1}')
         assert c.read_line(timeout=60) == line
         c.close()
+
+
+def test_a_client_line_over_1_mb_closes_the_connection(caplog):
+    caplog.set_level("WARNING", logger="dmx_docs.pipes")
+    assert pipes.MAX_LINE_BYTES == 1024 * 1024
+    with serving() as s:
+        c = Client(s.name)
+        c.send("x" * (pipes.MAX_LINE_BYTES - 1))   # just under the cap: answered
+        assert c.read_line(timeout=30) == "x" * (pipes.MAX_LINE_BYTES - 1)
+        try:
+            c.send("y" * (2 * pipes.MAX_LINE_BYTES))
+        except pywintypes.error as e:            # the server closed the pipe while the line was written
+            assert e.winerror in (109, 232, 233)
+        assert c.read_line(timeout=30) is None
+        c.close()
+    assert f"a line longer than {pipes.MAX_LINE_BYTES} bytes" in caplog.text
 
 
 def test_the_real_identity_is_this_process_user():
@@ -336,6 +357,73 @@ def test_over_max_connections_the_client_gets_busy():
         assert e.value.winerror == 231
         first.close()
         second.close()
+
+
+def _pipe_messages(caplog, name, n, timeout=10.0):
+    """The dmx_docs.pipes records naming the pipe `name`, once there are n of them (or the timeout)."""
+    deadline = time.monotonic() + timeout
+    while True:
+        found = [(r.levelname, r.getMessage()) for r in caplog.records
+                 if r.name == "dmx_docs.pipes" and r.getMessage().startswith(name + ":")]
+        if len(found) >= n or time.monotonic() > deadline:
+            return found
+        time.sleep(0.02)
+
+
+def test_a_full_pipe_is_logged_once_and_again_when_a_connection_frees(caplog):
+    caplog.set_level("INFO", logger="dmx_docs.pipes")
+    with serving(max_connections=2) as s:
+        full = ("WARNING", f"{s.name}: all 2 connections are in use")
+        free = ("INFO", f"{s.name}: a connection is free again")
+        a, b = Client(s.name), Client(s.name)
+        for c in (a, b):
+            c.send("x")
+            assert c.read_line() == "x"
+        for _ in range(3):                       # refused clients while full: no new line each time
+            with pytest.raises(pywintypes.error):
+                Client(s.name, wait=0)
+        assert _pipe_messages(caplog, s.name, 1) == [full]
+        a.close()
+        assert _pipe_messages(caplog, s.name, 2) == [full, free]
+        c = Client(s.name)
+        c.send("y")
+        assert c.read_line() == "y"
+        assert _pipe_messages(caplog, s.name, 3) == [full, free, full]
+        time.sleep(0.2)
+        assert _pipe_messages(caplog, s.name, 3, timeout=0) == [full, free, full]   # nothing more
+        b.close()
+        c.close()
+
+
+def test_a_failing_revert_to_self_ends_the_process(monkeypatch, caplog):
+    import os
+
+    import win32security
+
+    real_revert = win32security.RevertToSelf
+    exits = []
+
+    class Exited(Exception):
+        pass
+
+    def broken_revert():
+        real_revert()             # the test's worker thread really stops impersonating
+        raise pywintypes.error(5, "RevertToSelf", "Access is denied.")
+
+    def fake_exit(code):
+        exits.append(code)
+        raise Exited              # os._exit never returns
+
+    monkeypatch.setattr(win32security, "RevertToSelf", broken_revert)
+    monkeypatch.setattr(os, "_exit", fake_exit)
+    with serving(echo, pipes.token_identify([], None, CallerCache(300))) as s:
+        c = Client(s.name, identification=True)
+        c.send('{"jsonrpc":"2.0","id":1,"method":"initialize"}')
+        assert json.loads(c.read_line())["error"]["message"] == pipes.REFUSED
+        c.close()
+    assert exits == [1]
+    critical = [r for r in caplog.records if r.name == "dmx_docs.pipes" and r.levelname == "CRITICAL"]
+    assert len(critical) == 1 and "could not stop impersonating" in critical[0].getMessage()
 
 
 def test_pipe_security_allows_read_write_only_and_denies_anonymous():

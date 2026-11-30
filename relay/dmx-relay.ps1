@@ -31,7 +31,7 @@ $OPENABLE =@('.pdf', '.docx', '.doc', '.pptx', '.ppt', '.md', '.txt', '.xlsx', '
               '.png', '.jpg', '.jpeg', '.gif', '.bmp', '.tif', '.tiff', '.webp')
 
 $CONNECT_MS = 10000          # waiting for the pipe (not there yet, or every instance taken)
-$DRAIN_MS = 300000           # once stdin has ended: how long the answers still awaited may take
+$DRAIN_MS = 30000            # once stdin has ended: how long the answers still awaited may take
 $WHOAMI_MS = 60000
 $UNREACHABLE = 'The dmx server (' + $Server + ') cannot be reached. Check the network or ask IT.'
 $BUSY = 'The dmx server is busy (too many connections). Try again in a minute.'
@@ -318,6 +318,12 @@ function Send-ClientLine([string]$line) {
             if ($p['name'] -eq 'export_image') { $pending[$key] = 'save' }
             elseif ($p['name'] -eq 'open_document') { $pending[$key] = 'open' }
         }
+    } elseif ($req -is [System.Collections.IDictionary] -and $req['method'] -eq 'notifications/cancelled' -and
+              $req['params'] -is [System.Collections.IDictionary] -and $null -ne $req['params']['requestId']) {
+        # the server never answers a cancelled request: no longer awaited, no error for it if the pipe breaks
+        $cancelled = Get-IdKey $req['params']['requestId']
+        $waiting.Remove($cancelled)
+        $pending.Remove($cancelled)
     }
     try {
         Send-PipeLine $script:pipe $line

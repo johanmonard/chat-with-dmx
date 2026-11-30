@@ -418,6 +418,77 @@ def test_a_refused_refresh_fails_the_call_and_closes_the_connection(central_pipe
     assert any("at its new sign-in" in r.getMessage() for r in caplog.records if r.name == "dmx_docs.pipes")
 
 
+def _cancel(request_id):
+    return json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                       "params": {"requestId": request_id, "reason": "test"}})
+
+
+def _search_call(request_id):
+    return json.dumps({"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+                       "params": {"name": "search", "arguments": SEARCH}})
+
+
+def test_a_refused_call_cancelled_during_the_sign_in_closes_the_connection_at_once(two_worlds, monkeypatch, clock):
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def identify(handle):
+        calls.append(handle)
+        if len(calls) == 1:
+            return SALES_CALLER
+        entered.set()                                       # the new sign-in of the tool call below
+        assert release.wait(10)
+        raise Refused("test refusal")
+
+    with serving(two_worlds, None, monkeypatch, identify=identify) as srv:
+        s = Session(srv.prefix + "projects")
+        try:
+            assert "result" in s.initialize()
+            clock.t += 301
+            s.pipe.send(_search_call(41))
+            assert entered.wait(10)
+            s.pipe.send(_cancel(41))                         # MCP will never answer request 41
+            time.sleep(0.5)                                 # the session has the cancel before the refusal
+            started = time.monotonic()
+            release.set()
+            assert s.pipe.read_line(timeout=central.REFUSED_CLOSE_SECONDS + 10) is None   # no answer, end of pipe
+            assert time.monotonic() - started < central.REFUSED_CLOSE_SECONDS / 2
+        finally:
+            release.set()
+            s.close()
+    assert len(calls) == 2
+
+
+def test_a_refused_call_cancelled_before_its_answer_closes_the_connection_at_once(central_pipes, clock,
+                                                                                   monkeypatch):
+    import anyio
+
+    refused, cancel_sent = threading.Event(), threading.Event()
+    real = central.refresh_caller
+
+    async def slow_answer(ctx):
+        ok = await real(ctx)
+        if not ok:                                          # refused: the answer waits for the client's cancel
+            refused.set()
+            while not cancel_sent.is_set():
+                await anyio.sleep(0.01)
+            await anyio.sleep(5)                            # interrupted by the cancel: never answered
+        return ok
+
+    monkeypatch.setattr(central, "refresh_caller", slow_answer)
+    srv = central_pipes()
+    with srv.session("projects", "sales") as s:
+        srv._expect(REFUSE)
+        clock.t += 301
+        s.pipe.send(_search_call(42))
+        assert refused.wait(30)
+        s.pipe.send(_cancel(42))
+        cancel_sent.set()
+        started = time.monotonic()
+        assert s.pipe.read_line(timeout=central.REFUSED_CLOSE_SECONDS + 10) is None
+        assert time.monotonic() - started < central.REFUSED_CLOSE_SECONDS / 2
+
+
 def test_no_refresh_within_caller_cache_seconds(central_pipes, clock):
     srv = central_pipes()
     with srv.session("projects", "sales") as s:

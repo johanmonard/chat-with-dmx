@@ -470,15 +470,20 @@ Kerberos setting was needed.
 
 Things to know:
 
-* **One message at a time.** The relay handles one message at a time, so a slow call delays the next one of the same user.
+* **Several calls at once.** The relay passes messages both ways at the same time, and the server answers the
+  calls of one person side by side, up to the `workers` shared by everyone (4).
 * **Domain accounts only.** Only `ROTZINGERAG` domain accounts can sign in. A local account of the VM is refused
   ("Your Windows account is not accepted by the dmx server.") and the connection closes.
 * **One account per server.** Windows uses one file-sharing account per server for a PC. A PC that has a share of
   the VM mapped under another account is served with that account's rights.
-* **Changes are not instant.** Windows reuses a PC's file-sharing sign-in to the VM for its whole duration
-  (typically hours, until it is renewed). A disabled account or a removed group takes effect only when that sign-in
-  is renewed, plus up to `caller_cache_seconds`. A new group applies when Claude Desktop is restarted. For an
-  immediate cut-off, restart `serve-all` (the scheduled task): every connection then signs in again.
+* **Changes are not instant.** The server reads the account and groups of the PC's file-sharing sign-in to the VM.
+  Windows keeps that sign-in (its Kerberos ticket) for hours, typically up to about 10. A removed group or a
+  disabled account takes effect only when the PC's sign-in to the VM is renewed (the ticket expires, or the person
+  logs off and on), plus up to 2 × `caller_cache_seconds` (5 minutes each). A new group likewise needs the person
+  to log off and on (or run `klist purge`), then restart Claude Desktop. Restarting `serve-all` does not sign
+  anyone in again: the PC reuses the same sign-in.
+* **Restarting the server.** Restarting `serve-all` (the scheduled task) or the VM disconnects every colleague's
+  extensions. They must restart Claude Desktop: the relay does not reconnect by itself.
 * **Messages for users.** Server not reachable: "The dmx server (dmx-ws-vm01) cannot be reached. Check the network
   or ask IT." Too many connections: "The dmx server is busy (too many connections). Try again in a minute."
 

@@ -21,6 +21,7 @@ asked for) is silenced.
 
 from __future__ import annotations
 
+import collections
 import contextvars
 import ctypes
 import functools
@@ -68,6 +69,8 @@ MAX_PAUSE_SECONDS = 4 * 3600.0  # a world paused longer reopens by itself (an up
 ADMIN_HEADER = "x-dmx-admin"   # a custom header: a browser cannot send it cross-origin without a preflight
 GB = 1024 ** 3
 WHOAMI = "whoami"              # the pipe <prefix>whoami
+REFUSED_CLOSE_SECONDS = 10.0   # a connection whose new sign-in was refused closes at the latest this long after
+CANCELLED_KEPT = 64            # the last request ids a client cancelled, remembered per connection
 
 # The fixed caller of every central DocTools: no SID at all, so no reading rule lets it read anything
 # (not even rules naming Everyone). Only used if a tool body ever ran outside a request.
@@ -76,13 +79,34 @@ NO_RIGHTS = Caller(frozenset(), False, "nobody")
 class Bound:
     """The pipe connection of an MCP session, as its tool calls see it: the connection (its caller), how
     old its identification may get before a tool call identifies it again, and, once that was refused,
-    the id of the request whose answer is the last frame before the connection closes."""
+    the id of the request whose answer is the last frame before the connection closes.
+
+    A refused request the client cancels is never answered (MCP drops the answer of a cancelled request):
+    the connection then closes at once (close_now), and in any case at most REFUSED_CLOSE_SECONDS after
+    the refusal."""
 
     def __init__(self, conn: Connection, max_age: float):
         self.conn = conn
         self.max_age = max_age
-        self.close_after: object = None   # request id answered with REFUSED
+        self.close_after: object = None   # request id answered with REFUSED (None: close after the next frame)
         self.closing = False
+        self.refused = anyio.Event()      # set with closing
+        self.close_now = anyio.Event()    # the REFUSED answer will never be written: close at once
+        self.cancelled: collections.deque[str] = collections.deque(maxlen=CANCELLED_KEPT)  # ids the client cancelled
+
+    def refuse(self, request_id: object, answered: bool = True) -> None:
+        """The new identification was refused: no tool call runs any more, and the connection closes after
+        the answer to request_id (at once when that request is not going to be answered)."""
+        self.closing, self.close_after = True, request_id
+        if not answered or (request_id is not None and str(request_id) in self.cancelled):
+            self.close_now.set()
+        self.refused.set()
+
+    def client_cancelled(self, request_id: object) -> None:
+        """The client sent notifications/cancelled for request_id (compared as text, as MCP does)."""
+        self.cancelled.append(str(request_id))
+        if self.closing and self.close_after is not None and str(request_id) == str(self.close_after):
+            self.close_now.set()
 
 
 # The connection whose MCP session runs in this context. run_session sets it in the connection's own task
@@ -162,11 +186,15 @@ async def refresh_caller(ctx) -> bool:
         await bound.conn.refresh(bound.max_age)
     except Refused:
         try:
-            bound.close_after = ctx.request_context.request_id
+            request_id = ctx.request_context.request_id
         except (AttributeError, LookupError, ValueError):
-            bound.close_after = None   # unknown: the connection closes after the next frame
-        bound.closing = True
+            request_id = None   # unknown: the connection closes after the next frame
+        bound.refuse(request_id)
         return False
+    except BaseException:
+        if bound.conn.refused and not bound.closing:   # refused, but this call was cancelled meanwhile:
+            bound.refuse(None, answered=False)          # nothing will answer it, close at once
+        raise
     return True
 
 
@@ -453,7 +481,8 @@ async def run_session(mcp, conn: Connection, max_age: float = 300) -> None:
     line each way. The connection is bound to the session's tasks first (CONNECTION); a tool call
     identifies it again when its identification is max_age seconds old ([central] caller_cache_seconds).
     Ends when the client closes the pipe, the pipe breaks, or a new identification was refused (once
-    that call's answer is written)."""
+    that call's answer is written; at once when the client cancelled that call; at the latest
+    REFUSED_CLOSE_SECONDS after the refusal)."""
     import mcp_types as types
     from mcp.shared.message import SessionMessage
 
@@ -465,6 +494,7 @@ async def run_session(mcp, conn: Connection, max_age: float = 300) -> None:
     read_writer, read_stream = anyio.create_memory_object_stream[SessionMessage | Exception](0)
     write_stream, write_reader = anyio.create_memory_object_stream[SessionMessage](0)
     reading = anyio.CancelScope()
+    watching = anyio.CancelScope()   # the closer's
     written = anyio.Event()
 
     async def reader():
@@ -481,6 +511,11 @@ async def run_session(mcp, conn: Connection, max_age: float = 300) -> None:
                 except Exception:  # handed to the session, as stdio does; without the line (MCP logs it)
                     await read_writer.send(ValueError("a line that is not a JSON-RPC message"))
                     continue
+                params = getattr(message, "params", None)
+                if (getattr(message, "method", None) == "notifications/cancelled"
+                        and getattr(message, "id", None) is None and isinstance(params, dict)
+                        and params.get("requestId") is not None):
+                    bound.client_cancelled(params["requestId"])
                 await read_writer.send(SessionMessage(message))
 
     async def writer(scope: anyio.CancelScope):
@@ -498,15 +533,27 @@ async def run_session(mcp, conn: Connection, max_age: float = 300) -> None:
         finally:
             written.set()
 
+    async def closer(scope: anyio.CancelScope):
+        """Once a new sign-in was refused: the connection closes at once when the REFUSED answer will never
+        be written (the client cancelled that request), else at the latest REFUSED_CLOSE_SECONDS later
+        (normally the writer closes it as soon as that answer is written)."""
+        with watching:
+            await bound.refused.wait()
+            with anyio.move_on_after(REFUSED_CLOSE_SECONDS):
+                await bound.close_now.wait()
+            scope.cancel()
+
     async with anyio.create_task_group() as tg:
         tg.start_soon(reader)
         tg.start_soon(writer, tg.cancel_scope)
+        tg.start_soon(closer, tg.cancel_scope)
         await lowlevel.run(read_stream, write_stream, lowlevel.create_initialization_options())
         # The session is over and closed its write stream: the writer sends what is left, then the
-        # reader (which may still wait for a line) is cancelled.
+        # reader (which may still wait for a line) and the closer are cancelled.
         with anyio.move_on_after(30):
             await written.wait()
         reading.cancel()
+        watching.cancel()
 
 
 def whoami_answer(caller: Caller | None, not_served: dict[str, str]) -> str:
@@ -525,7 +572,9 @@ async def serve(config_path: Path, worlds: list[str] | None = None, *,
     its caller, then closes; the admin listener (pause/resume) on 127.0.0.1:[central] admin_port.
     identify(pipe handle) -> Caller signs each connection in (default: the client's Windows token, under
     the sign-in policy of signin.py). task_status.started() once every pipe exists. Raises ValueError (a
-    world without access = "acl") or RuntimeError (the admin port or a pipe name taken) before serving."""
+    world without access = "acl") or RuntimeError (the admin port or a pipe name taken) before serving.
+    All pipes run in one task group: an error of any pipe after start stops every world (the scheduled
+    task restarts the server)."""
     served, servers, first = build_worlds(config_path, worlds)
     if identify is None:
         identify = pipes.token_identify(first.access_admins, allowed_domain(first.access_domain_sid),
