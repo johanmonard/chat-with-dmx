@@ -68,12 +68,13 @@ def _serve_all(args, config_path: Path, parser) -> None:
 
     from . import central
     worlds = [w.strip() for w in args.worlds.split(",") if w.strip()] if args.worlds else None
+    # Before the first load_config: its warnings (old [central] keys) get the server's log format.
+    logging.basicConfig(level=logging.INFO, stream=sys.stderr,
+                        format="%(asctime)s %(name)s %(levelname)s %(message)s")
     try:
         load_config(config_path, world=(worlds or central.world_names(config_path))[0])
     except ValueError as e:
         parser.error(str(e))
-    logging.basicConfig(level=logging.INFO, stream=sys.stderr,
-                        format="%(asctime)s %(name)s %(levelname)s %(message)s")
     try:
         anyio.run(functools.partial(central.serve, config_path, worlds))
     except* (ValueError, RuntimeError) as group:   # a world without acl, the admin port or a pipe taken

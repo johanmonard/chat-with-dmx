@@ -1,10 +1,12 @@
 """serve-all: every world in one process (the central server on the VM), each on its own named pipe.
 
 Colleagues reach \\\\<machine>\\pipe\\dmx-docs-<world> over Windows file sharing (pipes.py). Each connection is
-signed in once, from the client's Windows token, and is one MCP session of the world's MCP server
-(build_server, central mode), as over stdio: one JSON message per line each way. The connection's Caller
-is bound to the session's tasks (CONNECTION_CALLER, set before the session starts); each tool call then
-runs in a worker thread of one pool shared by every world, as that caller. \\\\<machine>\\pipe\\dmx-docs-whoami
+signed in from the client's Windows token, and is one MCP session of the world's MCP server (build_server,
+central mode), as over stdio: one JSON message per line each way. The connection is bound to the
+session's tasks (CONNECTION, set before the session starts). A tool call first signs the connection in
+again when its last sign-in is [central] caller_cache_seconds old (a disabled account or a removed group
+is seen then; refused: that call answers REFUSED and the connection closes); it then runs in a worker
+thread of one pool shared by every world, as the connection's caller. \\\\<machine>\\pipe\\dmx-docs-whoami
 answers one line about the caller, then closes. Pause/resume of a world (its nightly update) stays on a
 loopback HTTP listener (127.0.0.1:[central] admin_port).
 
@@ -52,7 +54,7 @@ from . import pipes, sources, store
 from .access import Caller
 from .config import Config, load_config
 from .pipes import Connection, serve_pipe
-from .signin import CallerCache, allowed_domain
+from .signin import CallerCache, Refused, allowed_domain
 from .tools import DocTools
 
 log = logging.getLogger("dmx_docs.central")
@@ -71,11 +73,22 @@ WHOAMI = "whoami"              # the pipe <prefix>whoami
 # (not even rules naming Everyone). Only used if a tool body ever ran outside a request.
 NO_RIGHTS = Caller(frozenset(), False, "nobody")
 
-# The caller of the pipe connection whose MCP session runs in this context. run_session sets it in the
-# connection's own task before the session starts: every task of that session (its reader, the handler
-# of each request) inherits it, and no other connection's task can see it. None anywhere else.
-CONNECTION_CALLER: contextvars.ContextVar[Caller | None] = contextvars.ContextVar(
-    "dmx_docs_connection_caller", default=None)
+class Bound:
+    """The pipe connection of an MCP session, as its tool calls see it: the connection (its caller), how
+    old its identification may get before a tool call identifies it again, and, once that was refused,
+    the id of the request whose answer is the last frame before the connection closes."""
+
+    def __init__(self, conn: Connection, max_age: float):
+        self.conn = conn
+        self.max_age = max_age
+        self.close_after: object = None   # request id answered with REFUSED
+        self.closing = False
+
+
+# The connection whose MCP session runs in this context. run_session sets it in the connection's own task
+# before the session starts: every task of that session (its reader, the handler of each request)
+# inherits it, and no other connection's task can see it. None anywhere else.
+CONNECTION: contextvars.ContextVar[Bound | None] = contextvars.ContextVar("dmx_docs_connection", default=None)
 
 
 MCP_SERVER_LOGGER = "mcp.server.mcpserver.server"
@@ -129,10 +142,32 @@ class Gate:
 
 def request_caller(ctx) -> Caller | None:
     """The caller of the pipe connection this tool call came in on (None: not on a connection, or the
-    connection has no signed-in caller). `ctx`, the call's MCP context, carries nothing about the caller:
-    the caller belongs to the session's tasks (CONNECTION_CALLER)."""
-    caller = CONNECTION_CALLER.get()
+    connection has no signed-in caller, or its new identification was refused). `ctx`, the call's MCP
+    context, carries nothing about the caller: the caller belongs to the session's tasks (CONNECTION)."""
+    bound = CONNECTION.get()
+    caller = bound.conn.caller if bound is not None and not bound.closing else None
     return caller if isinstance(caller, Caller) else None
+
+
+async def refresh_caller(ctx) -> bool:
+    """Before a tool call: the connection is identified again when its identification is older than
+    [central] caller_cache_seconds. False when that was refused: the call answers REFUSED and the
+    connection closes once that answer is written. True otherwise (also outside a connection)."""
+    bound = CONNECTION.get()
+    if bound is None:
+        return True
+    if bound.closing:
+        return False
+    try:
+        await bound.conn.refresh(bound.max_age)
+    except Refused:
+        try:
+            bound.close_after = ctx.request_context.request_id
+        except (AttributeError, LookupError, ValueError):
+            bound.close_after = None   # unknown: the connection closes after the next frame
+        bound.closing = True
+        return False
+    return True
 
 
 class World:
@@ -212,9 +247,13 @@ class World:
 
     async def call(self, name: str, fn, kwargs: dict, ctx):
         started = time.monotonic()
-        caller = request_caller(ctx)
+        caller = request_caller(ctx)   # for the log line when the new identification is refused
         outcome = "error"
         try:
+            if not await refresh_caller(ctx):
+                outcome = "refused"
+                raise ToolError(pipes.REFUSED)
+            caller = request_caller(ctx)
             if caller is None:
                 outcome = "not signed in"
                 raise ToolError(NOT_SIGNED_IN)
@@ -409,21 +448,30 @@ def build_worlds(config_path: Path, worlds: list[str] | None = None) -> tuple[di
     return served, servers, first
 
 
-async def run_session(mcp, conn: Connection) -> None:
+async def run_session(mcp, conn: Connection, max_age: float = 300) -> None:
     """One MCP session of a world's server over a pipe connection, as over stdio: one JSON message per
-    line each way. The connection's caller is bound to the session's tasks first (CONNECTION_CALLER).
-    Ends when the client closes the pipe or the pipe breaks."""
+    line each way. The connection is bound to the session's tasks first (CONNECTION); a tool call
+    identifies it again when its identification is max_age seconds old ([central] caller_cache_seconds).
+    Ends when the client closes the pipe, the pipe breaks, or a new identification was refused (once
+    that call's answer is written)."""
     import mcp_types as types
     from mcp.shared.message import SessionMessage
 
     # This task is the connection's own (serve_pipe starts one per connection): the session's tasks are
     # all started below it and inherit the value; no other connection sees it.
-    CONNECTION_CALLER.set(conn.caller if isinstance(conn.caller, Caller) else None)
+    bound = Bound(conn, max_age)
+    CONNECTION.set(bound)
     lowlevel = mcp._lowlevel_server
     read_writer, read_stream = anyio.create_memory_object_stream[SessionMessage | Exception](0)
     write_stream, write_reader = anyio.create_memory_object_stream[SessionMessage](0)
+    reading = anyio.CancelScope()
+    written = anyio.Event()
 
     async def reader():
+        with reading:
+            await read_lines()
+
+    async def read_lines():
         async with read_writer:
             while (line := await conn.receive_line()) is not None:
                 if not line.strip():
@@ -439,15 +487,26 @@ async def run_session(mcp, conn: Connection) -> None:
         try:
             async with write_reader:
                 async for session_message in write_reader:
-                    await conn.send_line(session_message.message.model_dump_json(by_alias=True, exclude_unset=True))
+                    message = session_message.message
+                    await conn.send_line(message.model_dump_json(by_alias=True, exclude_unset=True))
+                    if bound.closing and (bound.close_after is None
+                                          or getattr(message, "id", None) == bound.close_after):
+                        scope.cancel()   # the REFUSED answer is written: the connection closes
+                        return
         except anyio.BrokenResourceError:   # the client is gone: nobody to answer, the session ends
             scope.cancel()
+        finally:
+            written.set()
 
     async with anyio.create_task_group() as tg:
         tg.start_soon(reader)
         tg.start_soon(writer, tg.cancel_scope)
         await lowlevel.run(read_stream, write_stream, lowlevel.create_initialization_options())
-        tg.cancel_scope.cancel()   # the session is over (it closed both streams); the reader may still wait
+        # The session is over and closed its write stream: the writer sends what is left, then the
+        # reader (which may still wait for a line) is cancelled.
+        with anyio.move_on_after(30):
+            await written.wait()
+        reading.cancel()
 
 
 def whoami_answer(caller: Caller | None, not_served: dict[str, str]) -> str:
@@ -483,7 +542,9 @@ async def serve(config_path: Path, worlds: list[str] | None = None, *,
         async with anyio.create_task_group() as tg:
             for name, mcp in servers.items():
                 await tg.start(functools.partial(serve_pipe, pipe_prefix + name,
-                                                 functools.partial(run_session, mcp), identify, **limits))
+                                                 functools.partial(run_session, mcp,
+                                                                   max_age=first.central_caller_cache_seconds),
+                                                 identify, **limits))
             await tg.start(functools.partial(serve_pipe, pipe_prefix + WHOAMI, whoami, identify, **limits))
             log.info("Serving %s on the pipes %s<world> (%d workers, busy after %g s, at most %d connections "
                      "per world)%s", ", ".join(servers), pipe_prefix, first.central_workers,

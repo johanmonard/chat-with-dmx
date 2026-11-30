@@ -1,7 +1,7 @@
 """Named-pipe transport of the central server: colleagues reach \\\\<server>\\pipe\\dmx-docs-<world> over
 Windows file sharing, which already signs them in (Kerberos). One connection = one line-based session
-(UTF-8 JSON lines ending in "\\n"); the caller is read from the client's Windows token once, after the
-first line, and stays fixed for the connection.
+(UTF-8 JSON lines ending in "\\n"); the caller is read from the client's Windows token after the first
+line, and read again on the same handle when the user of the connection asks (Connection.refresh).
 
 How blocking I/O meets anyio: every pipe instance is overlapped. Each wait (connect, read a line, write
 a line, identify) runs in a worker thread taken from this server's own CapacityLimiter (never anyio's
@@ -20,6 +20,7 @@ import functools
 import json
 import logging
 import threading
+import time
 from ctypes import wintypes
 from typing import Awaitable, Callable
 
@@ -335,18 +336,54 @@ class _Pipe:
                 event.Close()
 
 
-class Connection:
-    """One client connection: its caller (fixed for its lifetime) and its lines. Cancelling
-    receive_line or send_line closes the connection."""
+def _now() -> float:
+    """The clock of Connection.refresh (tests replace it)."""
+    return time.monotonic()
 
-    def __init__(self, pipe: _Pipe, name: str, caller: Caller, first_line: str):
+
+class Connection:
+    """One client connection: its caller and its lines. The caller is identified when the connection is
+    accepted and again by refresh(); cancelling receive_line or send_line closes the connection."""
+
+    def __init__(self, pipe: _Pipe, name: str, caller: Caller, first_line: str,
+                 identify: Callable[[int], Caller] | None = None, clock: Callable[[], float] | None = None):
         self.caller = caller
         self.first_line = first_line
         self._pipe = pipe
         self._name = name
+        self._identify = identify
+        self._clock = clock or _now
+        self.identified_at = self._clock()
+        self.refused = False          # a new identification was refused: the connection must close
         self._first_pending = True
         self._receiving = anyio.Lock()
         self._sending = anyio.Lock()
+        self._identifying = anyio.Lock()
+
+    async def refresh(self, max_age: float) -> Caller:
+        """The caller, identified again on this connection's handle (the identify it was accepted with, in
+        a thread of this server's own limiter) when its last identification is max_age seconds old or
+        more; the new caller replaces the old one. A group change or a disabled account is thus seen
+        within max_age (plus the CallerCache's own time). Raises signin.Refused when the new
+        identification is refused or fails: the caller is then None and the connection must be closed."""
+        from .signin import Refused
+
+        async with self._identifying:   # concurrent calls of one connection identify it once
+            if self.refused:
+                raise Refused("refused at an earlier sign-in")
+            if self._identify is None or self._clock() - self.identified_at < max_age:
+                return self.caller
+            try:
+                # Shielded: a cancelled tool call must not close the pipe (_Pipe.run stops it when
+                # cancelled); identify takes the time of one token read and its name lookups.
+                with anyio.CancelScope(shield=True):
+                    caller = await self._pipe.run(self._identify, int(self._pipe.handle))
+            except Exception as e:
+                log.warning("refused a connection on %s at its new sign-in: %s", self._name, _reason(e))
+                self.caller, self.refused = None, True
+                raise Refused(_reason(e)) from None
+            self.caller, self.identified_at = caller, self._clock()
+            return caller
 
     async def receive_line(self) -> str | None:
         """The next line (the first call returns first_line); None at end of the connection."""
@@ -387,7 +424,8 @@ async def serve_pipe(name: str, handler: Callable[[Connection], Awaitable[None]]
 
     path = PIPE_PREFIX + name
     security = pipe_security()
-    limiter = anyio.CapacityLimiter(2 * max_connections + 2)   # a read and a write per connection, accept
+    # a read, a write and a new identification (Connection.refresh) per connection, and the accept
+    limiter = anyio.CapacityLimiter(3 * max_connections + 2)
     slots = anyio.Semaphore(max_connections)
     alive = 0
 
@@ -425,7 +463,7 @@ async def serve_pipe(name: str, handler: Callable[[Connection], Awaitable[None]]
                 except anyio.BrokenResourceError:
                     pass
                 return
-            await handler(Connection(pipe, name, caller, first))
+            await handler(Connection(pipe, name, caller, first, identify))
         except anyio.BrokenResourceError:
             pass
         except Exception as e:

@@ -170,6 +170,74 @@ def test_the_real_identity_is_this_process_user():
         c.close()
 
 
+def test_the_real_identity_is_read_again_on_the_same_handle():
+    domain = primary_domain_sid()
+    if domain is None:
+        pytest.skip("this machine is not in an AD domain")
+
+    async def who(conn):
+        while await conn.receive_line() is not None:
+            await conn.send_line((await conn.refresh(0)).label)   # max_age 0: every line identifies again
+
+    with serving(who, pipes.token_identify([], domain, CallerCache(0))) as s:
+        c = Client(s.name, identification=True)
+        for i in range(3):
+            c.send(f'{{"id":{i}}}')
+            assert c.read_line() == Caller.from_token([]).label
+        c.close()
+
+
+def test_refresh_identifies_again_on_the_same_handle_only_when_old_enough():
+    handles = []
+
+    def identify(handle):
+        handles.append(handle)
+        return (A, B)[min(len(handles), 2) - 1]
+
+    async def who(conn):
+        while (line := await conn.receive_line()) is not None:
+            await conn.send_line((await conn.refresh(float(line))).label)
+
+    with serving(who, identify) as s:
+        c = Client(s.name)
+        c.send("300")                     # just identified: nothing to do
+        assert c.read_line() == "DMX\\a"
+        c.send("0")                       # identified again: B from now on
+        assert c.read_line() == "DMX\\b"
+        c.send("300")
+        assert c.read_line() == "DMX\\b"
+        c.close()
+    assert len(handles) == 2 and handles[0] == handles[1]
+
+
+def test_a_refused_refresh_raises_and_stays_refused(caplog):
+    calls = []
+
+    def identify(handle):
+        calls.append(handle)
+        if len(calls) > 1:
+            raise Refused("not an account of the AD domain")
+        return A
+
+    async def who(conn):
+        while await conn.receive_line() is not None:
+            try:
+                await conn.refresh(0)
+                await conn.send_line("ok")
+            except Refused:
+                await conn.send_line(f"refused {conn.caller} {conn.refused}")
+
+    with serving(who, identify) as s:
+        c = Client(s.name)
+        c.send("1")
+        assert c.read_line() == "refused None True"
+        c.send("2")
+        assert c.read_line() == "refused None True"   # without asking identify again
+        c.close()
+    assert len(calls) == 2
+    assert "at its new sign-in: not an account of the AD domain" in caplog.text
+
+
 def test_two_connections_each_keep_their_own_caller():
     async def who(conn):
         while (line := await conn.receive_line()) is not None:

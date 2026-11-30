@@ -202,10 +202,12 @@ class Central:
         self.prefix, self.worlds, self.admin_port = prefix, worlds, admin_port
         self._lock = threading.Lock()
         self._pending = []
+        self.identified = 0   # identify calls: connections accepted and identified again
 
     def identify(self, handle):
         """The server's identify: the next caller asked for (None: no caller; REFUSE: refused)."""
         with self._lock:
+            self.identified += 1
             caller = self._pending.pop(0) if self._pending else REFUSE
         if caller == REFUSE:
             raise Refused("test refusal")
@@ -368,6 +370,62 @@ def test_no_caller_is_refused(central_pipes):
         assert s.pipe.read_line() is None
     finally:
         s.close()
+
+
+class Clock:
+    """The connections' clock (pipes._now), moved by hand."""
+
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    c = Clock()
+    monkeypatch.setattr(pipes, "_now", c)
+    return c
+
+
+def test_the_caller_is_refreshed_after_caller_cache_seconds(central_pipes, clock):
+    srv = central_pipes()                                   # caller_cache_seconds: the default 300
+    with srv.session("projects", "sales") as s:
+        err, text = s.call("search", SEARCH)
+        assert not err and _sees(text) == {"Offre A"}
+        srv._expect("eng")                                  # the same Windows connection, now ENG's
+        clock.t += 300
+        err, text = s.call("search", SEARCH)
+        assert not err and _sees(text) == {"Plan B"}
+        err, text = s.call("search", SEARCH)                # the new caller stays for later calls
+        assert not err and _sees(text) == {"Plan B"}
+    assert srv.identified == 2
+
+
+def test_a_refused_refresh_fails_the_call_and_closes_the_connection(central_pipes, clock, caplog):
+    caplog.set_level(logging.INFO)
+    srv = central_pipes()
+    with srv.session("projects", "sales") as s:
+        assert not s.call("search", SEARCH)[0]
+        srv._expect(REFUSE)                                 # the account was disabled
+        clock.t += 301
+        err, text = s.call("search", SEARCH)
+        assert err and text.endswith(pipes.REFUSED) and "Offre" not in text
+        assert s.pipe.read_line(timeout=10) is None         # then end of pipe
+    lines = [r.getMessage() for r in caplog.records if r.name == "dmx_docs.central" and " search " in r.getMessage()]
+    assert lines[-1].startswith("projects search DMX\\sales ") and lines[-1].endswith(" refused")
+    assert any("at its new sign-in" in r.getMessage() for r in caplog.records if r.name == "dmx_docs.pipes")
+
+
+def test_no_refresh_within_caller_cache_seconds(central_pipes, clock):
+    srv = central_pipes()
+    with srv.session("projects", "sales") as s:
+        assert not s.call("search", SEARCH)[0]
+        clock.t += 299
+        err, text = s.call("search", SEARCH)
+        assert not err and _sees(text) == {"Offre A"}
+    assert srv.identified == 1
 
 
 def test_idle_sessions_do_not_block_a_tool_call(central_pipes):
