@@ -3,16 +3,24 @@
 from __future__ import annotations
 
 import fnmatch
+import logging
 import os
 import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+log = logging.getLogger("dmx_docs.config")
+
 DEFAULT_EXCLUDES = ["~$*", ".*", "$RECYCLE.BIN", "System Volume Information"]
 WORLD_NAME = re.compile(r"[a-z0-9_-]+")
 # Facet rules, MCP tools and server instructions of a world (see facets.py and server.py).
 PROFILES = ("projects", "marketing", "documentation", "offers", "engineering", "none")
+
+
+# [central] keys of the former HTTP listener, ignored with one warning per config file.
+OLD_CENTRAL_KEYS = ("port", "certfile", "keyfile")
+_warned: set[tuple[str, tuple[str, ...]]] = set()
 
 
 def _default_workers() -> int:
@@ -86,14 +94,13 @@ class Config:
     access: str = "world"
     access_admins: list[str] = field(default_factory=list)   # accounts that see every document
     access_domain_sid: str | None = None                      # AD domain SID prefix (else the running account's)
-    # The central server (serve-all, central.py): one HTTP process for every world. [central] in config.toml.
-    central_port: int = 8765
+    # The central server (serve-all, central.py): every world on a named pipe. [central] in config.toml.
     central_admin_port: int = 8766            # pause/resume of a world for its update: 127.0.0.1 only, plain HTTP
     central_workers: int = 4                  # tool calls running at once, all worlds together
     central_busy_seconds: float = 30          # a call waiting longer for a worker gets "busy"
     central_caller_cache_seconds: float = 300  # signed-in callers and their per-world Access kept this long
-    central_certfile: str | None = None       # HTTPS when both are set (relative: next to config.toml)
-    central_keyfile: str | None = None
+    central_max_connections: int = 50         # open connections per world; one more finds the server busy
+    central_first_line_seconds: float = 30    # a connection that sends nothing this long is closed
 
     def __post_init__(self) -> None:
         self.extensions = [e.lower() if e.startswith(".") else "." + e.lower() for e in self.extensions]
@@ -305,13 +312,16 @@ def load_config(path: str | os.PathLike, world: str | None = None) -> Config:
             raise ValueError(f"World '{name}': unknown access '{w['access']}' (use \"world\" or \"acl\")")
         kwargs["access"] = w["access"]
     cen = raw.get("central", {})
-    for key, attr, kind in (("port", "central_port", int), ("admin_port", "central_admin_port", int), ("workers", "central_workers", int),
+    for key, attr, kind in (("admin_port", "central_admin_port", int), ("workers", "central_workers", int),
                             ("busy_seconds", "central_busy_seconds", float),
-                            ("caller_cache_seconds", "central_caller_cache_seconds", float)):
+                            ("caller_cache_seconds", "central_caller_cache_seconds", float),
+                            ("max_connections", "central_max_connections", int),
+                            ("first_line_seconds", "central_first_line_seconds", float)):
         if key in cen:
             kwargs[attr] = kind(cen[key])
-    for key in ("certfile", "keyfile"):
-        if cen.get(key):
-            cp = Path(os.path.expandvars(str(cen[key])))
-            kwargs[f"central_{key}"] = str(cp if cp.is_absolute() else path.parent / cp)
+    old = [key for key in OLD_CENTRAL_KEYS if key in cen]
+    if old and (str(path), tuple(old)) not in _warned:
+        _warned.add((str(path), tuple(old)))
+        log.warning("%s: [central] %s no longer used (the central server serves named pipes): ignored.",
+                    path, ", ".join(old))
     return Config(**kwargs)

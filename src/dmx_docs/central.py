@@ -1,8 +1,12 @@
-"""serve-all: every world in one HTTP process (the central server on the VM).
+"""serve-all: every world in one process (the central server on the VM), each on its own named pipe.
 
-Each world's MCP server (build_server, central mode) is mounted at /<world>/mcp (stateless streamable
-HTTP, JSON answers). The NTLM layer (ntlm.py) signs every request in and hands over its Caller; each tool
-call then runs in a worker thread of one pool shared by every world, as that caller.
+Colleagues reach \\\\<machine>\\pipe\\dmx-docs-<world> over Windows file sharing (pipes.py). Each connection is
+signed in once, from the client's Windows token, and is one MCP session of the world's MCP server
+(build_server, central mode), as over stdio: one JSON message per line each way. The connection's Caller
+is bound to the session's tasks (CONNECTION_CALLER, set before the session starts); each tool call then
+runs in a worker thread of one pool shared by every world, as that caller. \\\\<machine>\\pipe\\dmx-docs-whoami
+answers one line about the caller, then closes. Pause/resume of a world (its nightly update) stays on a
+loopback HTTP listener (127.0.0.1:[central] admin_port).
 
 Fail closed: a tool call without a signed-in caller is refused ("Not signed in."), and a world's tools
 are built with a caller that reads nothing, never with the service account's identity. Only worlds with
@@ -15,25 +19,27 @@ asked for) is silenced.
 
 from __future__ import annotations
 
+import contextvars
 import ctypes
 import functools
 import ipaddress
 import inspect
+import json
 import logging
 import os
 import sqlite3
 import time
 import tomllib
 import typing
-from contextlib import AsyncExitStack, asynccontextmanager, closing
+from contextlib import closing
 from pathlib import Path
+from typing import Callable
 
 import anyio
 import anyio.to_thread
 from starlette.applications import Starlette
-from starlette.middleware import Middleware
 from starlette.responses import JSONResponse
-from starlette.routing import Mount, Route
+from starlette.routing import Route
 
 try:  # mcp >= 2
     from mcp.server.mcpserver import Context
@@ -41,12 +47,12 @@ try:  # mcp >= 2
 except ImportError:  # mcp 1.x
     from mcp.server.fastmcp import Context
     from mcp.server.fastmcp.exceptions import ToolError
-from mcp.server.transport_security import TransportSecuritySettings
 
-from . import sources, store
+from . import pipes, sources, store
 from .access import Caller
 from .config import Config, load_config
-from .ntlm import NtlmAuth
+from .pipes import Connection, serve_pipe
+from .signin import CallerCache, allowed_domain
 from .tools import DocTools
 
 log = logging.getLogger("dmx_docs.central")
@@ -58,16 +64,18 @@ UPDATING = "This world is being updated, try again in a few minutes."
 PAUSE_WAIT_SECONDS = 120.0   # how long a pause waits for the running calls of the world
 MAX_PAUSE_SECONDS = 4 * 3600.0  # a world paused longer reopens by itself (an update that never resumed it)
 ADMIN_HEADER = "x-dmx-admin"   # a custom header: a browser cannot send it cross-origin without a preflight
-HTTP_WARNING = "HTTP without a certificate: logins cross the LAN unencrypted."
 GB = 1024 ** 3
+WHOAMI = "whoami"              # the pipe <prefix>whoami
 
 # The fixed caller of every central DocTools: no SID at all, so no reading rule lets it read anything
 # (not even rules naming Everyone). Only used if a tool body ever ran outside a request.
 NO_RIGHTS = Caller(frozenset(), False, "nobody")
 
-# The DNS-rebinding check of the MCP transport only accepts Host: localhost; colleagues reach the VM by
-# its name. Every request is signed in by NTLM before it gets here.
-NO_HOST_CHECK = TransportSecuritySettings(enable_dns_rebinding_protection=False)
+# The caller of the pipe connection whose MCP session runs in this context. run_session sets it in the
+# connection's own task before the session starts: every task of that session (its reader, the handler
+# of each request) inherits it, and no other connection's task can see it. None anywhere else.
+CONNECTION_CALLER: contextvars.ContextVar[Caller | None] = contextvars.ContextVar(
+    "dmx_docs_connection_caller", default=None)
 
 
 MCP_SERVER_LOGGER = "mcp.server.mcpserver.server"
@@ -120,13 +128,10 @@ class Gate:
 
 
 def request_caller(ctx) -> Caller | None:
-    """The caller the sign-in layer put on the HTTP request of this tool call (None: no request, or no
-    signed-in caller)."""
-    try:
-        request = ctx.request_context.request
-    except (AttributeError, LookupError, ValueError):
-        return None
-    caller = getattr(getattr(request, "state", None), "dmx_caller", None)
+    """The caller of the pipe connection this tool call came in on (None: not on a connection, or the
+    connection has no signed-in caller). `ctx`, the call's MCP context, carries nothing about the caller:
+    the caller belongs to the session's tasks (CONNECTION_CALLER)."""
+    caller = CONNECTION_CALLER.get()
     return caller if isinstance(caller, Caller) else None
 
 
@@ -301,10 +306,6 @@ def world_names(config_path: Path) -> list[str]:
     return names
 
 
-def _caller_from_token(admins: list[str], token) -> Caller:
-    return Caller.from_token_handle(token, admins)
-
-
 async def _start_admin(app, port: int):
     """The admin app on 127.0.0.1:port in this event loop. Returns the coroutine function that stops it.
     Raises RuntimeError when the port cannot be taken: without it no update could pause the worlds."""
@@ -348,7 +349,7 @@ def _is_loopback(host: str | None) -> bool:
 
 
 def build_admin_app(served: dict[str, World]) -> Starlette:
-    """POST /<world>/pause and /<world>/resume (paths /_admin/<world>/...; build_app serves it on its own
+    """POST /<world>/pause and /<world>/resume (paths /_admin/<world>/...; serve runs it on its own
     loopback listener): the nightly update of one world (dmx.ps1 pull). Refused with 403 unless the
     peer is this machine, the request carries X-DMX-Admin: 1 and has no Origin header (a web page in a
     browser on this machine cannot send it cross-origin)."""
@@ -370,26 +371,12 @@ def build_admin_app(served: dict[str, World]) -> Starlette:
                              Route("/_admin/{world}/resume", admin, methods=["POST"])])
 
 
-class RefuseOrigin:
-    """ASGI middleware: 403 for any HTTP request that carries an Origin header (browsers send it; the relay does not)."""
-
-    def __init__(self, app):
-        self.app = app
-
-    async def __call__(self, scope, receive, send):
-        if scope["type"] == "http" and any(name == b"origin" for name, _ in scope.get("headers") or []):
-            await JSONResponse({"error": "Browser requests are not accepted."}, status_code=403)(scope, receive, send)
-            return
-        await self.app(scope, receive, send)
-
-
-def build_app(config_path: Path, worlds: list[str] | None = None, auth: bool = True,
-              admin_port: int | None = None) -> Starlette:
-    """Every world of the config (or those named) at /<world>/mcp, and GET /_whoami, behind the NTLM
-    sign-in when `auth` (auth=False: tests, which put the caller in the request state themselves).
-    Raises ValueError, naming them, when a world does not have access = "acl".
-    admin_port: also serve the admin routes (build_admin_app) on 127.0.0.1:<port>, plain HTTP, in this
-    process and event loop, for as long as the app runs; the app does not start without that listener."""
+def build_worlds(config_path: Path, worlds: list[str] | None = None) -> tuple[dict[str, World], dict, Config]:
+    """Every world of the config (or those named): its World (one worker pool for all of them) and its MCP
+    server (build_server, central mode). Returns (World by name, MCP server by name, the first world's
+    config: it holds the [central] and [access] settings). Raises ValueError, naming them, when a world
+    does not have access = "acl". A world without enough free memory for its vectors is not served: each
+    of its tool calls answers why."""
     config_path = Path(config_path)
     quiet_mcp_tool_logs()
     cfgs = [load_config(config_path, world=name) for name in (worlds or world_names(config_path))]
@@ -397,10 +384,12 @@ def build_app(config_path: Path, worlds: list[str] | None = None, auth: bool = T
     if refused:
         raise ValueError(f"serve-all serves only worlds with access = \"acl\" (each person sees what the "
                          f"file server lets them read); not \"acl\": {', '.join(refused)}")
+    if any(cfg.world == WHOAMI for cfg in cfgs):
+        raise ValueError(f"serve-all cannot serve a world named {WHOAMI}: that pipe answers who is signed in")
     first = cfgs[0]
     gate = Gate(first.central_workers, first.central_busy_seconds)
     not_served: dict[str, str] = {}
-    servers, routes, served = [], [], {}
+    served, servers = {}, {}
     from .server import build_server
 
     for cfg in cfgs:
@@ -415,39 +404,96 @@ def build_app(config_path: Path, worlds: list[str] | None = None, auth: bool = T
         world = World(cfg, gate, not_served, refusal)
         if refusal is None:
             world.load_vectors()
-        mcp = build_server(cfg, central=True, world=world)
-        routes.append(Mount(f"/{cfg.world}", app=mcp.streamable_http_app(
-            json_response=True, stateless_http=True, transport_security=NO_HOST_CHECK)))
-        servers.append(mcp)
+        servers[cfg.world] = build_server(cfg, central=True, world=world)
         served[cfg.world] = world
-    log.info("Serving %s (%d workers, busy after %g s)%s", ", ".join(f"/{c.world}/mcp" for c in cfgs),
-             gate.workers, gate.busy_seconds, f"; not served: {', '.join(not_served)}" if not_served else "")
+    return served, servers, first
 
-    async def whoami(request):
-        caller = getattr(request.state, "dmx_caller", None)
-        if not isinstance(caller, Caller):
-            return JSONResponse({"error": NOT_SIGNED_IN}, status_code=401)
-        return JSONResponse({"caller": caller.label, "admin": caller.admin, "groups": len(caller.sids),
-                             "not_served": dict(not_served)})
 
-    @asynccontextmanager
-    async def lifespan(_app):
-        async with AsyncExitStack() as stack:
-            for mcp in servers:
-                await stack.enter_async_context(mcp.session_manager.run())
-            if admin_port:
-                stack.push_async_callback((await _start_admin(build_admin_app(served), admin_port)))
-            yield
+async def run_session(mcp, conn: Connection) -> None:
+    """One MCP session of a world's server over a pipe connection, as over stdio: one JSON message per
+    line each way. The connection's caller is bound to the session's tasks first (CONNECTION_CALLER).
+    Ends when the client closes the pipe or the pipe breaks."""
+    import mcp_types as types
+    from mcp.shared.message import SessionMessage
 
-    # The relay never sends an Origin header: one that carries it is a web page in a browser (it would get the
-    # sign-in challenge and the user's Windows identity). Refused before the NTLM sign-in.
-    middleware = [Middleware(RefuseOrigin)]
-    if auth:
-        middleware.append(Middleware(NtlmAuth, make_caller=functools.partial(_caller_from_token, first.access_admins),
-                                     cache_seconds=first.central_caller_cache_seconds,
-                                     domain_sid=first.access_domain_sid))
-    app = Starlette(routes=[Route("/_whoami", whoami, methods=["GET"]), *routes], middleware=middleware,
-                    lifespan=lifespan)
-    app.state.worlds = served  # world name -> World
-    app.state.admin_app = build_admin_app(served)
-    return app
+    # This task is the connection's own (serve_pipe starts one per connection): the session's tasks are
+    # all started below it and inherit the value; no other connection sees it.
+    CONNECTION_CALLER.set(conn.caller if isinstance(conn.caller, Caller) else None)
+    lowlevel = mcp._lowlevel_server
+    read_writer, read_stream = anyio.create_memory_object_stream[SessionMessage | Exception](0)
+    write_stream, write_reader = anyio.create_memory_object_stream[SessionMessage](0)
+
+    async def reader():
+        async with read_writer:
+            while (line := await conn.receive_line()) is not None:
+                if not line.strip():
+                    continue
+                try:
+                    message = types.jsonrpc_message_adapter.validate_json(line, by_name=False)
+                except Exception:  # handed to the session, as stdio does; without the line (MCP logs it)
+                    await read_writer.send(ValueError("a line that is not a JSON-RPC message"))
+                    continue
+                await read_writer.send(SessionMessage(message))
+
+    async def writer(scope: anyio.CancelScope):
+        try:
+            async with write_reader:
+                async for session_message in write_reader:
+                    await conn.send_line(session_message.message.model_dump_json(by_alias=True, exclude_unset=True))
+        except anyio.BrokenResourceError:   # the client is gone: nobody to answer, the session ends
+            scope.cancel()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(reader)
+        tg.start_soon(writer, tg.cancel_scope)
+        await lowlevel.run(read_stream, write_stream, lowlevel.create_initialization_options())
+        tg.cancel_scope.cancel()   # the session is over (it closed both streams); the reader may still wait
+
+
+def whoami_answer(caller: Caller | None, not_served: dict[str, str]) -> str:
+    """The whoami pipe's one line."""
+    if not isinstance(caller, Caller):
+        return json.dumps({"error": NOT_SIGNED_IN})
+    return json.dumps({"caller": caller.label, "admin": caller.admin, "groups": len(caller.sids),
+                       "not_served": dict(not_served)})
+
+
+async def serve(config_path: Path, worlds: list[str] | None = None, *,
+                identify: Callable[[int], Caller] | None = None, pipe_prefix: str = "dmx-docs-",
+                task_status=anyio.TASK_STATUS_IGNORED) -> None:
+    """The central server, until cancelled: every world of the config (or those named) on the pipe
+    <pipe_prefix><world>, one MCP session per connection; <pipe_prefix>whoami answers one JSON line about
+    its caller, then closes; the admin listener (pause/resume) on 127.0.0.1:[central] admin_port.
+    identify(pipe handle) -> Caller signs each connection in (default: the client's Windows token, under
+    the sign-in policy of signin.py). task_status.started() once every pipe exists. Raises ValueError (a
+    world without access = "acl") or RuntimeError (the admin port or a pipe name taken) before serving."""
+    served, servers, first = build_worlds(config_path, worlds)
+    if identify is None:
+        identify = pipes.token_identify(first.access_admins, allowed_domain(first.access_domain_sid),
+                                        CallerCache(first.central_caller_cache_seconds))
+    not_served = next(iter(served.values())).not_served   # shared by every world
+    limits = {"max_connections": first.central_max_connections,
+              "first_line_seconds": first.central_first_line_seconds}
+
+    async def whoami(conn: Connection) -> None:
+        await conn.send_line(whoami_answer(conn.caller, not_served))
+
+    stop_admin = await _start_admin(build_admin_app(served), first.central_admin_port)
+    try:
+        async with anyio.create_task_group() as tg:
+            for name, mcp in servers.items():
+                await tg.start(functools.partial(serve_pipe, pipe_prefix + name,
+                                                 functools.partial(run_session, mcp), identify, **limits))
+            await tg.start(functools.partial(serve_pipe, pipe_prefix + WHOAMI, whoami, identify, **limits))
+            log.info("Serving %s on the pipes %s<world> (%d workers, busy after %g s, at most %d connections "
+                     "per world)%s", ", ".join(servers), pipe_prefix, first.central_workers,
+                     first.central_busy_seconds, first.central_max_connections,
+                     f"; not served: {', '.join(not_served)}" if not_served else "")
+            task_status.started()
+    except BaseExceptionGroup as group:   # one pipe failed (its name taken): that error, not a group
+        if len(group.exceptions) == 1 and isinstance(group.exceptions[0], Exception):
+            raise group.exceptions[0] from None
+        raise
+    finally:
+        with anyio.CancelScope(shield=True):
+            await stop_admin()

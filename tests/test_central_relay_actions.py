@@ -13,7 +13,7 @@ from dmx_docs.access import CURRENT_CALLER, KEEP_ALWAYS, AccessStore, Caller
 from dmx_docs.extract import pymupdf
 from dmx_docs.store import path_key
 from dmx_docs.tools import DocTools
-from test_central import SALES, ENG, call, client_for, two_worlds  # noqa: F401  (fixture)
+from test_central import SALES, ENG, call, central_pipes, two_worlds  # noqa: F401  (fixtures)
 from test_offer_tools import _register_submission, offers_world_linked, _tools_index, _thor_db, verifying  # noqa: F401
 from test_view_page import tools  # noqa: F401  (fixture: local DocTools on a THOR tree)
 
@@ -30,9 +30,9 @@ def offre_a(config_path) -> str:
 
 
 @pytest.fixture
-def client(two_worlds):
-    with client_for(two_worlds) as c:
-        yield c
+def client(central_pipes):
+    """The central server of two_worlds, on its own test pipes."""
+    return central_pipes()
 
 
 @pytest.fixture

@@ -11,8 +11,6 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-from test_central import two_worlds  # noqa: F401  (fixture)
-
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -426,45 +424,6 @@ def test_build_extensions_writes_one_mcpb_per_world(tmp_path):
     assert cfg["args"][4] == "${__dirname}/server/dmx-relay.ps1"
     assert cfg["args"][-2:] == ["-Url", "${user_config.server_url}/projects/mcp"]
     assert m["user_config"]["server_url"]["default"] == "http://dmx-ws-vm01:8765"
-
-
-def test_relay_signs_in_with_ntlm_against_the_central_server(two_worlds):
-    """The real central app (auth=True) in uvicorn: the relay's NTLM handshake over one keep-alive
-    connection, as the logged-on user, then a tools/list and /_whoami."""
-    import socket
-    import time
-
-    import uvicorn
-
-    from dmx_docs import central
-
-    with socket.socket() as sk:
-        sk.bind(("127.0.0.1", 0))
-        port = sk.getsockname()[1]
-    server = uvicorn.Server(uvicorn.Config(central.build_app(two_worlds, ["projects"], auth=True),
-                                           host="127.0.0.1", port=port, log_level="warning"))
-    server.install_signal_handlers = lambda: None
-    t = threading.Thread(target=server.run, daemon=True)
-    t.start()
-    try:
-        for _ in range(200):
-            if server.started:
-                break
-            time.sleep(0.1)
-        assert server.started
-        url = f"http://127.0.0.1:{port}/projects/mcp"
-        msgs = [{"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
-                {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}]
-        out, err = run_relay(url, msgs, timeout=120)
-        who = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(RELAY),
-                              "-Url", url, "-WhoAmI"], capture_output=True, timeout=60)
-    finally:
-        server.should_exit = True
-        t.join(10)
-    answers = out_lines(out)
-    assert [a["id"] for a in answers] == [1, 2], (answers, err)
-    assert all("search" in {x["name"] for x in a["result"]["tools"]} for a in answers)
-    assert "caller" in json.loads(who.stdout.decode("utf-8"))
 
 
 def test_build_extensions_config_builds_every_world_of_the_config(tmp_path):

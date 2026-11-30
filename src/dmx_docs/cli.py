@@ -53,33 +53,32 @@ def _caller(args, cfg, parser):
         parser.error(str(e))
 
 
+def _leaves(e: BaseException) -> list[BaseException]:
+    """The exceptions inside (nested) exception groups."""
+    if isinstance(e, BaseExceptionGroup):
+        return [leaf for sub in e.exceptions for leaf in _leaves(sub)]
+    return [e]
+
+
 def _serve_all(args, config_path: Path, parser) -> None:
-    """The central server: uvicorn, HTTPS when [central] certfile and keyfile are set."""
-    import uvicorn
+    """The central server: every world on its named pipe, until stopped."""
+    import functools
+
+    import anyio
 
     from . import central
     worlds = [w.strip() for w in args.worlds.split(",") if w.strip()] if args.worlds else None
     try:
-        cfg = load_config(config_path, world=(worlds or central.world_names(config_path))[0])
+        load_config(config_path, world=(worlds or central.world_names(config_path))[0])
     except ValueError as e:
         parser.error(str(e))
-    if bool(cfg.central_certfile) != bool(cfg.central_keyfile):
-        parser.error("[central] HTTPS needs both certfile and keyfile.")
     logging.basicConfig(level=logging.INFO, stream=sys.stderr,
                         format="%(asctime)s %(name)s %(levelname)s %(message)s")
     try:
-        app = central.build_app(config_path, worlds, auth=True, admin_port=cfg.central_admin_port)
-    except ValueError as e:
-        print(f"serve-all not started: {e}", file=sys.stderr)
+        anyio.run(functools.partial(central.serve, config_path, worlds))
+    except* (ValueError, RuntimeError) as group:   # a world without acl, the admin port or a pipe taken
+        print("serve-all stopped: " + "; ".join(str(e) for e in _leaves(group)), file=sys.stderr)
         sys.exit(2)
-    ssl = {}
-    if cfg.central_certfile:
-        ssl = {"ssl_certfile": cfg.central_certfile, "ssl_keyfile": cfg.central_keyfile}
-    else:
-        logging.getLogger("dmx_docs.central").warning(central.HTTP_WARNING)
-    # proxy_headers=False: the client address is the TCP peer's, never one read from X-Forwarded-For
-    # (the NTLM handshake is bound to it).
-    uvicorn.run(app, host=args.host, port=args.port or cfg.central_port, proxy_headers=False, **ssl)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -156,10 +155,9 @@ def main(argv: list[str] | None = None) -> None:
 
     p = sub.add_parser("serve", help="run the MCP server (stdio) for Claude Desktop / Claude Code")
     _as_groups(p)
-    p = sub.add_parser("serve-all", help="run the central server: every world over HTTP at /<world>/mcp, "
-                                         "each person signed in by NTLM and answered with their own rights")
-    p.add_argument("--host", default="0.0.0.0", help="network interface (default: all)")
-    p.add_argument("--port", type=int, default=None, help="default: [central] port, else 8765")
+    p = sub.add_parser("serve-all", help="run the central server: every world on a named pipe "
+                                         "(\\\\<machine>\\pipe\\dmx-docs-<world>), each person answered "
+                                         "with their own rights")
     p.add_argument("--worlds", default=None, metavar="A,B", help="worlds to serve (default: every world)")
     p = sub.add_parser("acl-survey", help="read-only: which accounts and groups can read the indexed folders "
                                           "(one report per world, changes nothing)")
