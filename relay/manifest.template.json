@@ -18,8 +18,10 @@
         "Bypass",
         "-File",
         "${__dirname}/server/dmx-relay.ps1",
-        "-Url",
-        "${user_config.server_url}/@WORLD@/mcp"
+        "-Server",
+        "${user_config.server}",
+        "-World",
+        "@WORLD@"
       ],
       "env": {
         "DMX_ALLOWED_HOSTS": "${user_config.allowed_hosts}"
@@ -27,11 +29,11 @@
     }
   },
   "user_config": {
-    "server_url": {
+    "server": {
       "type": "string",
       "title": "dmx server",
-      "description": "Address of the central dmx server (leave the default unless IT says otherwise).",
-      "default": "http://dmx-ws-vm01:8765",
+      "description": "Name of the machine of the central dmx server (leave the default unless IT says otherwise).",
+      "default": "dmx-ws-vm01",
       "required": true
     },
     "allowed_hosts": {

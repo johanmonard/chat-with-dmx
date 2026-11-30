@@ -1,9 +1,12 @@
-# dmx-relay.ps1 - stdio MCP server that forwards each JSON-RPC line to the central dmx server
-# (http(s)://host:port/<world>/mcp), signed in as the logged-on Windows user (NTLM), and carries out
-# on this PC the actions the server hands back (DMX-RELAY markers: save an image, open a document).
+# dmx-relay.ps1 - stdio MCP server that relays JSON-RPC lines both ways over the central dmx server's named
+# pipe \\<server>\pipe\dmx-docs-<world> (Windows file sharing signs the logged-on user in; the pipe is opened
+# at identification level: the server can read who we are, never act as us), and carries out on this PC the
+# actions the server hands back (DMX-RELAY markers: save an image, open a document).
 # Windows PowerShell 5.1, no modules. stdout carries JSON-RPC lines only; diagnostics go to stderr.
 param(
-    [string]$Url,
+    [string]$Server = 'dmx-ws-vm01',
+    [string]$World,
+    [string]$PipePrefix = 'dmx-docs-',                # test hook
     [string]$ExportDir = 'C:\dmx-rag\exports',
     [string]$OpenWith = '',
     [string]$AllowedHosts = $env:DMX_ALLOWED_HOSTS,   # UNC hosts a document may be opened from (empty = none)
@@ -11,7 +14,6 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-[System.Net.ServicePointManager]::Expect100Continue = $false
 Add-Type -AssemblyName System.Web.Extensions
 $json = New-Object System.Web.Script.Serialization.JavaScriptSerializer
 $json.MaxJsonLength = [int]::MaxValue
@@ -28,72 +30,72 @@ $MAX_IMAGE_BYTES = 12 * 1024 * 1024
 $OPENABLE =@('.pdf', '.docx', '.doc', '.pptx', '.ppt', '.md', '.txt', '.xlsx', '.xlsm', '.xls', '.one',
               '.png', '.jpg', '.jpeg', '.gif', '.bmp', '.tif', '.tiff', '.webp')
 
+$CONNECT_MS = 10000          # waiting for the pipe (not there yet, or every instance taken)
+$DRAIN_MS = 300000           # once stdin has ended: how long the answers still awaited may take
+$WHOAMI_MS = 60000
+$UNREACHABLE = 'The dmx server (' + $Server + ') cannot be reached. Check the network or ask IT.'
+$BUSY = 'The dmx server is busy (too many connections). Try again in a minute.'
+$REFUSED = 'Your Windows account is not accepted by the dmx server.'
+
 function Write-Diag([string]$msg) {
     [Console]::Error.WriteLine('dmx-relay: ' + $msg)
 }
 
-if (-not $Url) { Write-Diag 'missing -Url'; exit 2 }
-$uri = New-Object System.Uri($Url)
-$cache = New-Object System.Net.CredentialCache
-$cache.Add((New-Object System.Uri($uri.GetLeftPart([System.UriPartial]::Authority))), 'NTLM',
-           [System.Net.CredentialCache]::DefaultNetworkCredentials)
+if ($PipePrefix -notmatch '^[A-Za-z0-9_.-]*$') { Write-Diag 'invalid -PipePrefix'; exit 2 }
+if (-not $WhoAmI -and $World -notmatch '^[A-Za-z0-9_.-]+$') { Write-Diag 'missing or invalid -World'; exit 2 }
 
-# Returns @{ Status = <int>; Body = <string> }. Status 0: server not reachable.
-function Send-Http([string]$target, [string]$method, [string]$body) {
-    $req = [System.Net.HttpWebRequest]::Create($target)
-    $req.Method = $method
-    $req.Proxy = $null   # direct connection on the LAN: never through a system or browser proxy
-    $req.Credentials = $cache
-    $req.PreAuthenticate = $false
-    $req.AllowAutoRedirect = $false
-    $req.KeepAlive = $true
-    $req.UnsafeAuthenticatedConnectionSharing = $true
-    $req.ConnectionGroupName = 'dmx-relay'
-    $req.Timeout = 300000
-    $req.ReadWriteTimeout = 300000
-    $req.UserAgent = 'dmx-relay'
-    if ($method -eq 'POST') {
-        $bytes = $utf8.GetBytes($body)
-        $req.ContentType = 'application/json'
-        $req.Accept = 'application/json, text/event-stream'
-        $req.ContentLength = $bytes.Length
-        $s = $req.GetRequestStream()
-        $s.Write($bytes, 0, $bytes.Length)
-        $s.Close()
-    }
-    $resp = $null
+# Opens \\$Server\pipe\<name>: @{ Pipe = <connected NamedPipeClientStream> } or @{ Error = <text for the user> }.
+function Open-Pipe([string]$name) {
+    $pipe = New-Object System.IO.Pipes.NamedPipeClientStream($Server, $name, [System.IO.Pipes.PipeDirection]::InOut,
+        [System.IO.Pipes.PipeOptions]::Asynchronous, [System.Security.Principal.TokenImpersonationLevel]::Identification)
     try {
-        $resp = $req.GetResponse()
-    } catch [System.Net.WebException] {
-        $resp = $_.Exception.Response
-        if ($null -eq $resp) { return @{ Status = 0; Body = '' } }
-    }
-    try {
-        $rs = $resp.GetResponseStream()
-        $rd = New-Object System.IO.StreamReader($rs, $utf8)
-        $text = $rd.ReadToEnd()
-        $rd.Close()
-        return @{ Status = [int]$resp.StatusCode; Body = $text }
-    } finally {
-        $resp.Close()
+        $pipe.Connect($CONNECT_MS)
+        return @{ Pipe = $pipe; Error = $null }
+    } catch {
+        $e = $_.Exception
+        if ($e -is [System.Management.Automation.MethodInvocationException] -and $e.InnerException) { $e = $e.InnerException }
+        $pipe.Dispose()
+        Write-Diag ('could not open the pipe ' + $name + ' on ' + $Server + ': ' + $e.GetType().Name)
+        if ($e -is [System.UnauthorizedAccessException]) { return @{ Pipe = $null; Error = $REFUSED } }
+        # every instance taken: ERROR_SEM_TIMEOUT (121) at the end of the wait, or ERROR_PIPE_BUSY (231)
+        $code = $e.HResult -band 0xFFFF
+        if ($e -is [System.IO.IOException] -and ($code -eq 121 -or $code -eq 231)) { return @{ Pipe = $null; Error = $BUSY } }
+        return @{ Pipe = $null; Error = $UNREACHABLE }   # no such pipe (TimeoutException), network path not found...
     }
 }
 
-if ($WhoAmI) {
-    $who = New-Object System.Uri($uri, '/_whoami')
-    $r = Send-Http $who.AbsoluteUri 'GET' ''
-    if ($r.Status -eq 0) { Write-Diag ("The dmx server (" + $uri.Host + ") cannot be reached. Check the network or ask IT."); exit 1 }
-    [Console]::Out.WriteLine($r.Body)
-    if ($r.Status -ge 400) { exit 1 }
-    exit 0
+function Send-PipeLine($pipe, [string]$line) {
+    $bytes = $utf8.GetBytes($line + "`n")
+    $pipe.Write($bytes, 0, $bytes.Length)
 }
 
-$stdin = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), $utf8)
+function New-PipeReader($pipe) { return (New-Object System.IO.StreamReader($pipe, $utf8, $false, 65536)) }
+
 $stdout = New-Object System.IO.StreamWriter([Console]::OpenStandardOutput(), $utf8)
 $stdout.NewLine = "`n"
 $stdout.AutoFlush = $true
 
 function Write-Line([string]$s) { $stdout.WriteLine($s) }
+
+if ($WhoAmI) {
+    $c = Open-Pipe ($PipePrefix + 'whoami')
+    if ($c.Error) { Write-Diag $c.Error; exit 1 }
+    $answer = $null
+    try {
+        Send-PipeLine $c.Pipe '{}'   # the server identifies a connection once its first line has come
+        $t = (New-PipeReader $c.Pipe).ReadLineAsync()
+        if ($t.Wait($WHOAMI_MS)) { $answer = $t.Result }
+    } catch {
+        Write-Diag ('whoami failed: ' + $_.Exception.GetType().Name)
+    } finally {
+        $c.Pipe.Dispose()
+    }
+    if (-not $answer) { Write-Diag ('No answer from the dmx server (' + $Server + ').'); exit 1 }
+    Write-Line $answer
+    try { $who = $json.DeserializeObject($answer) } catch { exit 1 }
+    if ($who -isnot [System.Collections.IDictionary] -or $who.ContainsKey('error')) { exit 1 }
+    exit 0
+}
 
 function New-ErrorLine($id, [string]$message) {
     $o = [ordered]@{ jsonrpc = '2.0'; id = $id; error = [ordered]@{ code = -32000; message = $message } }
@@ -264,62 +266,130 @@ function Convert-Marker($msg, [string]$expected) {
 
 function Get-IdKey($id) { return ($id.GetType().Name + ':' + $id) }
 
-# Requests forwarded as export_image / open_document, waiting for their answer: id key -> expected action.
+# Requests forwarded and not answered yet: id key -> id (each gets an error if the pipe breaks).
+$waiting = @{}
+# Of those, the export_image / open_document requests: id key -> expected action ('save' / 'open').
 $pending = @{}
+$pipe = $null
+$fromPipe = $null
+$pipeTask = $null
+$connectError = $null   # the pipe could not be opened: the first request with an id gets it, then the relay ends
 
-while ($true) {
-    $line = $stdin.ReadLine()
-    if ($null -eq $line) { break }
-    if (-not $line.Trim()) { continue }
+function Stop-Broken {
+    Write-Diag 'the connection to the dmx server ended'
+    foreach ($id in @($waiting.Values)) { Write-Line (New-ErrorLine $id $UNREACHABLE) }
+    exit 1
+}
+
+# A line from Claude: opens the pipe on the first one, notes the requests, sends the line unchanged.
+function Send-ClientLine([string]$line) {
+    if (-not $line.Trim()) { return }
     $id = $null
     $hasId = $false
     $key = $null
+    $req = $null
     try {
         $req = $json.DeserializeObject($line)
-        if ($req -is [System.Collections.IDictionary] -and $req.ContainsKey('id') -and $null -ne $req['id']) {
-            $hasId = $true; $id = $req['id']; $key = Get-IdKey $id
-            $p = $req['params']
-            if ($req['method'] -eq 'tools/call' -and $p -is [System.Collections.IDictionary]) {
-                if ($p['name'] -eq 'export_image') { $pending[$key] = 'save' }
-                elseif ($p['name'] -eq 'open_document') { $pending[$key] = 'open' }
-            }
-        }
     } catch {
         Write-Line (New-ErrorLine $null 'The relay received a message that is not valid JSON.')
-        continue
+        return
     }
-    try {
-        $r = Send-Http $uri.AbsoluteUri 'POST' $line
-    } catch {
-        Write-Diag ('request failed: ' + $_.Exception.GetType().Name)
-        $r = @{ Status = 0; Body = '' }
+    if ($req -is [System.Collections.IDictionary] -and $req.ContainsKey('id') -and $null -ne $req['id']) {
+        $hasId = $true; $id = $req['id']; $key = Get-IdKey $id
     }
-    $expected = $null
-    if ($hasId -and $pending.ContainsKey($key)) { $expected = $pending[$key]; $pending.Remove($key) }
-    if ($r.Status -eq 0) {
-        if ($hasId) { Write-Line (New-ErrorLine $id ('The dmx server (' + $uri.Host + ') cannot be reached. Check the network or ask IT.')) }
-        continue
-    }
-    if ($r.Status -eq 401) {
-        if ($hasId) { Write-Line (New-ErrorLine $id 'Your Windows login was not accepted by the dmx server.') }
-        continue
-    }
-    if ($r.Status -ge 300) {
-        if ($hasId) { Write-Line (New-ErrorLine $id ('dmx server error ' + $r.Status + '.')) }
-        continue
-    }
-    $body = $r.Body
-    if ($r.Status -eq 202 -or -not $body.Trim()) { continue }
-    if ($expected -and $body.Contains('DMX-RELAY ')) {
-        try {
-            $msg = $json.DeserializeObject($body)
-            # only the answer to that very request (same id) is obeyed
-            if ($msg -is [System.Collections.IDictionary] -and $null -ne $msg['id'] -and (Get-IdKey $msg['id']) -eq $key) {
-                if (Convert-Marker $msg $expected) { $body = $json.Serialize($msg) }
-            }
-        } catch {
-            Write-Diag ('could not read the answer: ' + $_.Exception.GetType().Name)
+    if (-not $script:connectError -and $null -eq $script:pipe) {
+        $c = Open-Pipe ($PipePrefix + $World)
+        if ($c.Error) {
+            $script:connectError = $c.Error
+        } else {
+            $script:pipe = $c.Pipe
+            $script:fromPipe = New-PipeReader $c.Pipe
+            $script:pipeTask = $script:fromPipe.ReadLineAsync()
         }
     }
-    Write-Line ($body.Trim() -replace "[\r\n]+", ' ')
+    if ($script:connectError) {
+        if ($hasId) { Write-Line (New-ErrorLine $id $script:connectError); exit 1 }
+        return
+    }
+    if ($hasId -and $req.ContainsKey('method')) {   # a request (not our answer to a server request)
+        $waiting[$key] = $id
+        $p = $req['params']
+        if ($req['method'] -eq 'tools/call' -and $p -is [System.Collections.IDictionary]) {
+            if ($p['name'] -eq 'export_image') { $pending[$key] = 'save' }
+            elseif ($p['name'] -eq 'open_document') { $pending[$key] = 'open' }
+        }
+    }
+    try {
+        Send-PipeLine $script:pipe $line
+    } catch {
+        Write-Diag ('could not write to the dmx server: ' + $_.Exception.GetType().Name)
+        Stop-Broken
+    }
+}
+
+# A line from the server: answers may come in any order and messages without a request (notifications,
+# server requests) at any time; all go to Claude unchanged, except the answer to a pending export_image /
+# open_document request (its own id), whose marker is carried out here.
+function Receive-ServerLine([string]$line) {
+    if (-not $line.Trim()) { return }
+    $msg = $null
+    try { $msg = $json.DeserializeObject($line) } catch { Write-Diag 'the server sent a line that is not JSON' }
+    if ($msg -is [System.Collections.IDictionary] -and -not $msg.ContainsKey('method') -and $null -ne $msg['id']) {
+        $key = Get-IdKey $msg['id']
+        $waiting.Remove($key)
+        if ($pending.ContainsKey($key)) {
+            $expected = $pending[$key]
+            $pending.Remove($key)
+            try {
+                if (Convert-Marker $msg $expected) { $line = $json.Serialize($msg) }
+            } catch {
+                Write-Diag ('could not read the answer: ' + $_.Exception.GetType().Name)
+            }
+        }
+    }
+    Write-Line $line
+}
+
+function Close-Pipe { if ($null -ne $pipe) { $pipe.Dispose() } }
+
+# One loop, two reads in flight: stdin and the pipe; whichever line comes first is handled, then that read is
+# started again. Ends with stdin (once the awaited answers are in) or with the pipe.
+$stdin = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), $utf8)
+$stdinTask = $stdin.ReadLineAsync()
+$drain = $null
+while ($true) {
+    $tasks = New-Object 'System.Collections.Generic.List[System.Threading.Tasks.Task]'
+    if ($null -ne $stdinTask) { $tasks.Add($stdinTask) }
+    if ($null -ne $pipeTask) { $tasks.Add($pipeTask) }
+    $wait = -1
+    if ($null -ne $drain) { $wait = [int][Math]::Max(0, $DRAIN_MS - $drain.ElapsedMilliseconds) }
+    $i = [System.Threading.Tasks.Task]::WaitAny($tasks.ToArray(), $wait)
+    if ($i -lt 0) {
+        Write-Diag 'stdin has ended and the last answers did not come'
+        Close-Pipe
+        exit 1
+    }
+    if ([object]::ReferenceEquals($tasks[$i], $stdinTask)) {
+        $line = $stdinTask.GetAwaiter().GetResult()
+        if ($null -eq $line) {
+            $stdinTask = $null
+            if ($connectError) { exit 1 }
+            if ($null -eq $pipe -or $waiting.Count -eq 0) { Close-Pipe; exit 0 }
+            $drain = [System.Diagnostics.Stopwatch]::StartNew()
+            continue
+        }
+        $stdinTask = $stdin.ReadLineAsync()
+        Send-ClientLine $line
+    } else {
+        $line = $null
+        try {
+            $line = $pipeTask.GetAwaiter().GetResult()
+        } catch {
+            Write-Diag ('could not read from the dmx server: ' + $_.Exception.GetType().Name)
+        }
+        if ($null -eq $line) { Stop-Broken }
+        $pipeTask = $fromPipe.ReadLineAsync()
+        Receive-ServerLine $line
+        if ($null -eq $stdinTask -and $waiting.Count -eq 0) { Close-Pipe; exit 0 }
+    }
 }
