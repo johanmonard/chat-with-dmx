@@ -25,19 +25,19 @@ from typing import Callable
 
 import anyio.to_thread
 
+from .signin import CallerCache, Refused, primary_domain_sid, signed_in_user
+
 log = logging.getLogger("dmx_docs.ntlm")
 
 PENDING_SECONDS = 30.0
 MAX_PENDING = 1024        # handshakes in progress; beyond it the oldest is dropped
-MAX_CALLERS = 1024        # cached callers; beyond it the least recently signed in is dropped
 MAX_HEADER = 16384        # longest Authorization header accepted (NTLM messages are a few hundred bytes)
 
 _SIGNATURE = b"NTLMSSP\x00"
 _NEGOTIATE, _CHALLENGE, _AUTHENTICATE = 1, 2, 3
 
 
-class _Refused(Exception):
-    """The request is not signed in; the text says why (for the log, never a token)."""
+_Refused = Refused
 
 
 class _NoHeader(_Refused):
@@ -66,53 +66,6 @@ def _dispose(server) -> None:
             pass
 
 
-_ANONYMOUS = "S-1-5-7"
-_AUTHENTICATED_USERS = "S-1-5-11"
-_GUESTS = "S-1-5-32-546"
-
-
-def primary_domain_sid() -> str | None:
-    """SID of the AD domain this machine is joined to, from the local LSA (no domain controller needed);
-    None for a workgroup machine or when the LSA cannot be read."""
-    import win32security
-
-    try:
-        policy = win32security.LsaOpenPolicy(None, win32security.POLICY_VIEW_LOCAL_INFORMATION)
-        try:
-            _name, sid = win32security.LsaQueryInformationPolicy(
-                policy, win32security.PolicyPrimaryDomainInformation)
-        finally:
-            win32security.LsaClose(policy)
-    except Exception as e:
-        log.warning("cannot read this machine's AD domain: %s", type(e).__name__)
-        return None
-    return win32security.ConvertSidToStringSid(sid) if sid is not None else None
-
-
-def _signed_in_user(token, domain_sid: str) -> str:
-    """The user SID of a completed login's token. Only accounts of the machine's AD domain sign in:
-    a local account of this machine (or another domain's) cannot read the file server, so it must not
-    read here either. NTLM also completes an anonymous login (a Type-3 with empty fields) and may map
-    a failed one to Guest; neither is a sign-in here. Windows puts Authenticated Users in every token
-    except anonymous and Guest ones, so it is required."""
-    import win32security
-
-    sid = win32security.ConvertSidToStringSid(win32security.GetTokenInformation(token, win32security.TokenUser)[0])
-    if sid == _ANONYMOUS:
-        raise _Refused("anonymous login")
-    if not sid.startswith("S-1-5-21-") or sid.rpartition("-")[0] != domain_sid:
-        raise _Refused("not an account of the AD domain")
-    if sid.startswith("S-1-5-21-") and sid.rpartition("-")[2] == "501":
-        raise _Refused("guest login")
-    groups = {win32security.ConvertSidToStringSid(g): attrs
-              for g, attrs in win32security.GetTokenInformation(token, win32security.TokenGroups)}
-    if not groups.get(_AUTHENTICATED_USERS, 0) & win32security.SE_GROUP_ENABLED:
-        raise _Refused("login is not an authenticated user")
-    if _GUESTS in groups:
-        raise _Refused("guest login")
-    return sid
-
-
 class NtlmAuth:
     """ASGI middleware: NTLM sign-in in front of `app`. On success the caller built by
     make_caller(token handle) is in scope["state"]["dmx_caller"]. Callers are cached by user SID for
@@ -127,13 +80,12 @@ class NtlmAuth:
         self._domain_sid = domain_sid
         self.make_caller = make_caller
         self.cache_seconds = cache_seconds
+        self._cache = CallerCache(cache_seconds, clock)
         self._clock = clock
         self._max_pending = max(1, max_pending)
         self._pending_seconds = pending_seconds
         self._pending: OrderedDict[tuple[str, int], tuple[float, object]] = OrderedDict()  # -> (deadline, ServerAuth)
         self._pending_lock = threading.Lock()
-        self._callers: OrderedDict[str, tuple[float, object]] = OrderedDict()  # user SID -> (expiry, caller)
-        self._callers_lock = threading.Lock()
 
     # -- ASGI ---------------------------------------------------------------------------------------
 
@@ -245,13 +197,13 @@ class NtlmAuth:
                 raise _Refused("NTLM handshake not complete")
             token = server.ctxt.QuerySecurityContextToken()
             try:
-                sid = _signed_in_user(token, self._allowed_domain())
-                caller = self._cached_caller(sid)
+                sid = signed_in_user(token, self._allowed_domain())
+                caller = self._cache.get(sid)
                 if caller is None:
                     caller = self.make_caller(token)
                     if caller is None:
                         raise _Refused("no caller for this login")
-                    self._remember_caller(sid, caller)
+                    self._cache.put(sid, caller)
             finally:
                 token.Close()
         finally:
@@ -304,26 +256,3 @@ class NtlmAuth:
     def pending_count(self) -> int:
         with self._pending_lock:
             return len(self._pending)
-
-    # -- caller cache -------------------------------------------------------------------------------
-
-    def _cached_caller(self, sid: str):
-        now = self._clock()
-        with self._callers_lock:
-            hit = self._callers.get(sid)
-            if hit is None:
-                return None
-            if hit[0] < now:
-                del self._callers[sid]
-                return None
-            return hit[1]
-
-    def _remember_caller(self, sid: str, caller) -> None:
-        now = self._clock()
-        with self._callers_lock:
-            self._callers[sid] = (now + self.cache_seconds, caller)
-            self._callers.move_to_end(sid)
-            for k in [k for k, (expiry, _c) in self._callers.items() if expiry < now]:
-                del self._callers[k]
-            while len(self._callers) > MAX_CALLERS:
-                self._callers.popitem(last=False)
