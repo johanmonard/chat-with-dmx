@@ -463,10 +463,12 @@ Kerberos setting was needed.
    (`C:\dmx-rag\venv\Scripts\python.exe`, or `%DMX_RAG_LOCAL%\venv\Scripts\python.exe` where `DMX_RAG_LOCAL` is set,
    e.g. `J:\chatwithdmx\venv\Scripts\python.exe` on the VM):
    `<that python> scripts\build_extensions.py --config config.toml --out dist` writes
-   `dist\dmx-<world>.mcpb`, one per world (open a file in Claude Desktop to install it). Each asks for
-   the server name (default `dmx-ws-vm01`) and for `allowed_hosts`, the file servers a
-   document may be opened from. Enter them exactly as they appear in the document paths
-   (`\\NAME\share`), e.g. `DMX-FS01,DMX-FS01.rotzingerag.local`; any other server is refused.
+   `dist\dmx-<world>.mcpb`, one per world (open a file in Claude Desktop to install it, or upload it
+   for the whole organization: Organization settings > Connectors > Desktop). Installing asks nothing:
+   the server (`--server`, default `dmx-ws-vm01.rotzingerag.local`) and the file servers a document may
+   be opened from (`--allowed-hosts`, default `DMX-FS01,DMX-FS01.rotzingerag.local`, exactly as in the
+   document paths `\\NAME\share`; any other server is refused) are written into the file. To change
+   them, build again with a higher `--version` and upload it as a new version.
 
 Things to know:
 

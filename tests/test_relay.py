@@ -629,9 +629,10 @@ def test_unusual_unc_hosts_are_refused_even_when_listed(run_open, unc):
     assert "was not found" not in text and not rec.exists()
 
 
-def test_the_manifest_default_allows_the_file_server(run_open):
-    m = json.loads((ROOT / "relay" / "manifest.template.json").read_text(encoding="utf-8"))
-    d = m["user_config"]["allowed_hosts"]["default"]
+def test_the_built_in_file_servers_allow_the_file_server(run_open):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import build_extensions
+    d = build_extensions.ALLOWED_HOSTS
     assert d == "DMX-FS01,DMX-FS01.rotzingerag.local"
     # the host passes to the existence check (the name does not resolve here: "not found", no program)
     out, rec = run_open(open_payload("\\\\dmx-fs01.\\share\\a.pdf", ".pdf", 1), "-AllowedHosts", d)
@@ -651,11 +652,29 @@ def test_build_extensions_writes_one_mcpb_per_world(tmp_path):
     cfg = m["server"]["mcp_config"]
     assert cfg["command"] == "powershell.exe"
     assert cfg["args"] == ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${__dirname}/server/dmx-relay.ps1",
-                           "-Server", "${user_config.server}", "-World", "projects"]
-    assert cfg["env"] == {"DMX_ALLOWED_HOSTS": "${user_config.allowed_hosts}"}
-    server = m["user_config"]["server"]
-    assert (server["title"], server["default"], server["required"]) == ("dmx server", "dmx-ws-vm01", True)
-    assert "server_url" not in m["user_config"]
+                           "-Server", "dmx-ws-vm01.rotzingerag.local", "-World", "projects"]
+    assert cfg["env"] == {"DMX_ALLOWED_HOSTS": "DMX-FS01,DMX-FS01.rotzingerag.local"}
+    assert "user_config" not in m   # installing asks nothing
+
+
+def test_build_extensions_writes_the_given_server_and_file_servers(tmp_path):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import build_extensions
+    [path] = build_extensions.build(["offers"], tmp_path, "1.2.0", "dmx-ws-vm02", "FS1,FS1.example.local")
+    with zipfile.ZipFile(path) as z:
+        text = z.read("manifest.json").decode("utf-8")
+    m = json.loads(text)
+    assert "@" not in text and m["version"] == "1.2.0"
+    assert m["server"]["mcp_config"]["args"][6] == "dmx-ws-vm02"
+    assert m["server"]["mcp_config"]["env"] == {"DMX_ALLOWED_HOSTS": "FS1,FS1.example.local"}
+
+
+@pytest.mark.parametrize("server, hosts", [('a"b', "FS1"), ("dmx", 'FS1,"x'), ("dmx", "FS1 FS2"), ("", "FS1")])
+def test_build_extensions_refuses_names_that_are_not_machine_names(tmp_path, server, hosts):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import build_extensions
+    with pytest.raises(ValueError):
+        build_extensions.build(["offers"], tmp_path, server=server, allowed_hosts=hosts)
 
 
 def test_build_extensions_config_builds_every_world_of_the_config(tmp_path):
