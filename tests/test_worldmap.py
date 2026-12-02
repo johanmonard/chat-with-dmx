@@ -174,7 +174,7 @@ import asyncio  # noqa: E402
 from dmx_docs.config import Config  # noqa: E402
 
 
-@pytest.mark.parametrize("profile", ["projects", "marketing", "documentation", "none"])
+@pytest.mark.parametrize("profile", ["projects", "marketing", "documentation", "service", "none"])
 def test_world_map_tool_and_instructions_in_every_profile(tmp_path, profile):
     from mcp import Client
 

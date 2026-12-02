@@ -86,7 +86,8 @@ max_read_chars = 40000
 # folder), 'documentation' (category = chapter folder, language from _FR/_DE/_EN in the file
 # name), 'offers' (client offers: facets from the folder names, register of priced offer lines)
 # 'engineering' (category = discipline decided from disciplines.toml, section = first folder below the
-# root) or 'none'. A world may set its own extensions, exclude and roots (first-run seed).
+# root), 'service' (category = first folder, section = the folder below it, language from
+# _FR/_DE/_EN in the file name) or 'none'. A world may set its own extensions, exclude and roots (first-run seed).
 # access: "world" (default: everyone who reaches the world reads every document) or "acl" (each caller
 # sees only the documents whose folder's file-server reading rule lets them read; the rules are read
 # by `dmx.ps1 permissions` / launcher 8 into access.sqlite3, see [access] below).

@@ -612,7 +612,7 @@ def test_tool_schemas_are_unchanged_in_central_mode(tmp_path):
         async with Client(server) as client:
             return [t.model_dump() for t in (await client.list_tools()).tools]
 
-    for profile in ("projects", "marketing", "documentation", "offers", "engineering", "none"):
+    for profile in ("projects", "marketing", "documentation", "offers", "engineering", "service", "none"):
         cfg = Config(roots=[str(tmp_path)], data_dir=tmp_path / "data", world=profile, world_title=profile,
                      profile=profile, embedding_model="hash:256", access="acl")
         local = asyncio.run(listed(build_server(cfg, Caller(frozenset()))))

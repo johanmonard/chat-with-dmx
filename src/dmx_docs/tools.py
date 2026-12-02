@@ -656,19 +656,21 @@ class DocTools:
 
     def _facets(self, con, doc_ids: set[int]) -> dict[int, str]:
         """One line per document: project / collection / section / type (projects), category
-        (marketing), discipline and section (engineering), category and language (documentation), client / offer / type / country (offers)."""
+        (marketing), discipline and section (engineering), category and language (documentation), category, section and language (service), client / offer / type / country (offers)."""
         if not doc_ids or self.cfg.profile == "none":
             return {}
         ids = list(doc_ids)
         if self.cfg.profile == "offers":
             return self._offer_facets(con, ids)
-        if self.cfg.profile in ("marketing", "documentation", "engineering"):
+        if self.cfg.profile in ("marketing", "documentation", "engineering", "service"):
             out = {}
             for r in con.execute(f"SELECT * FROM doc_facets WHERE doc_id IN ({','.join('?' * len(ids))})", ids):
                 if self.cfg.profile == "engineering":
                     out[r["doc_id"]] = f"discipline {r['category'] or 'Unknown'} · section {r['section'] or '(none)'}"
                     continue
                 line = f"category {r['category'] or 'unknown'}"
+                if self.cfg.profile == "service":
+                    line += f" · section {r['section'] or '(none)'} · language {r['language'] or 'unknown'}"
                 if self.cfg.profile == "documentation":
                     line += f" · language {r['language'] or 'unknown'}"
                 out[r["doc_id"]] = line

@@ -206,6 +206,9 @@ def live_overview(con, cfg, allows=None) -> Overview:
         head.append("By file type: " + _counts(con, f"SELECT d.ext, count(*) n FROM {docs} GROUP BY 1 ORDER BY n DESC"))
         if cfg.profile == "documentation":
             head.append("By language: " + by("language"))
+        if cfg.profile == "service":
+            head.append("By category: " + by("category"))
+            head.append("By language: " + by("language"))
         if cfg.profile == "engineering":
             head.append("By discipline: " + by("category"))
             head.append("By section: " + by("section"))

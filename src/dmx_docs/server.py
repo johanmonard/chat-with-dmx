@@ -150,6 +150,38 @@ Hits marked (OCR) come from scanned pages read by OCR: the text can contain reco
 check codes, numbers and names with view_page before quoting them.
 """
 
+SERVICE_INSTRUCTIONS = """\
+Read-only access to the after-sales (service) department's documents of Demaurex (robotic
+packaging lines: Paloma, Presto, Hector, Delfi, Astor, Nestor): machine documentation and spare-parts
+pictures, modernisation (retrofit) offers and projects, spare parts and parts kits, helpline and
+training material, the department's directives and management files; PDF, Word, Excel,
+PowerPoint and mails, mostly French, also German and English.
+Each search hit shows its category = the first folder (Documentation, Modernisations, Parts,
+Support Technique, Directives, Management, Shared, Transfert), its section = the folder below it
+(e.g. Modernisations > Offres, Support Technique > Helpline) and its language when the file name
+carries a _FR/_DE/_EN tag. The project folders of each machine are in the projects world and the
+standard manual in the documentation world: say so when the question belongs there.
+
+""" + WORLD_MAP_LINE + "\n\n" + """\
+Never answer from the first search alone. Follow this loop for every question:
+
+1. REFORMULATE the question into 2-4 search queries: French, English and German terms, machine,
+   part and client names, exact codes and part numbers in "double quotes". Filter with category=
+   and section= when the kind of document is known (category="Parts" for spare parts,
+   category="Modernisations" section="Offres" for retrofit offers, category="Support Technique" for
+   helpline cases and trainings).
+2. RETRIEVE with `search` (hybrid by default; mode="keyword" for names, codes and part numbers);
+   browse with `list_folder`.
+3. EVALUATE each hit: does the excerpt answer the question or only share words? Read the best
+   documents with `read_document` / `find_in_document`; look at pictures with `view_page`.
+4. RETRY with other words or another language if coverage is thin, at most 3 rounds.
+5. SYNTHESIZE in the user's language, only from what you read, citing full path + page. State
+   clearly what was not found.
+
+Hits marked (OCR) come from scanned pages read by OCR: the text can contain recognition errors -
+check codes, numbers and names with view_page before quoting them.
+"""
+
 GENERIC_INSTRUCTIONS = """\
 Read-only access to the company's "{title}" documents (Demaurex: robotic packaging lines).
 """ + WORLD_MAP_LINE + "\n" + """\
@@ -284,6 +316,8 @@ def instructions_for(cfg: Config) -> str:
         base = OFFERS_INSTRUCTIONS
     elif cfg.profile == "engineering":
         base = ENGINEERING_INSTRUCTIONS
+    elif cfg.profile == "service":
+        base = SERVICE_INSTRUCTIONS
     else:
         base = GENERIC_INSTRUCTIONS.format(title=cfg.world_title or cfg.world)
     return base + "\n" + PICTURES_NOTE
@@ -606,6 +640,36 @@ def build_server(cfg: Config, caller: Caller | None = None, central: bool = Fals
                             limit=limit, mode=mode, category=category, section=section, expand=expand,
                             pictures=pictures)
 
+    def service_search(query: str, folder: str | None = None, file_type: str | None = None,
+                       modified_after: str | None = None, limit: int = 10, mode: str = "hybrid",
+                       category: str | None = None, section: str | None = None, language: str | None = None,
+                       expand: bool | None = None, pictures: bool = False) -> str:
+        """Search the after-sales (service) documents by meaning and keywords. Returns excerpts with file
+        path and page, each document's category, section and language, how each one matched (keyword,
+        semantic or both) and its meaning similarity to the query (strong >= 0.86, medium 0.83-0.86,
+        weak < 0.83 = often off topic). These are hints: judge by reading.
+
+        Args:
+            query: What to look for (any language; documents are mostly French).
+                Use "double quotes" for exact phrases, codes or part numbers, and word* for prefix matches.
+            folder: Optional folder path to restrict the search to (includes subfolders).
+            file_type: Optional file type, e.g. 'pdf', 'docx', 'xlsx', 'pptx', 'msg'.
+            modified_after: Optional date (YYYY, YYYY-MM or YYYY-MM-DD) - only files modified since then.
+            limit: Number of results (1-30, default 10). At most 3 excerpts per document.
+            mode: 'hybrid' (default), 'keyword' (exact words, codes, names) or 'semantic' (by meaning).
+            category: Optional first folder(s), comma-separated: Documentation, Modernisations, Parts,
+                Support Technique, Directives, Management, Shared, Transfert.
+            section: Optional folder(s) below the category, e.g. "Offres", "Helpline", "Kits de pièces".
+            language: Optional language(s) from the file name, comma-separated: fr, de, en. Most files
+                carry no tag: repeat without it when results are thin.
+            expand: Widen the keyword part with the company thesaurus. Default: as configured.
+            pictures: True to search only the descriptions of pictures (photos, schemas, screenshots,
+                picture pages, picture files), e.g. to find a picture to show or export.
+        """
+        return tools.search(query, folder=folder, file_type=file_type, modified_after=modified_after,
+                            limit=limit, mode=mode, category=category, section=section, language=language,
+                            expand=expand, pictures=pictures)
+
     def plain_search(query: str, folder: str | None = None, file_type: str | None = None,
                      modified_after: str | None = None, limit: int = 10, mode: str = "hybrid",
                      expand: bool | None = None, pictures: bool = False) -> str:
@@ -871,6 +935,8 @@ def build_server(cfg: Config, caller: Caller | None = None, central: bool = Fals
         tool()(offer_verify)  # writes into the shared folder: not read-only
     elif cfg.profile == "engineering":
         tool(name="search", **kw)(engineering_search)
+    elif cfg.profile == "service":
+        tool(name="search", **kw)(service_search)
     else:
         tool(name="search", **kw)(plain_search)
 

@@ -15,7 +15,7 @@ log = logging.getLogger("dmx_docs.config")
 DEFAULT_EXCLUDES = ["~$*", ".*", "$RECYCLE.BIN", "System Volume Information"]
 WORLD_NAME = re.compile(r"[a-z0-9_-]+")
 # Facet rules, MCP tools and server instructions of a world (see facets.py and server.py).
-PROFILES = ("projects", "marketing", "documentation", "offers", "engineering", "none")
+PROFILES = ("projects", "marketing", "documentation", "offers", "engineering", "service", "none")
 
 
 # [central] keys of the former HTTP listener, ignored with one warning per config file.

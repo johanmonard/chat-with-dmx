@@ -185,6 +185,21 @@ def compute_documentation(path: str, root: str) -> dict:
     return out
 
 
+def compute_service(path: str, root: str) -> dict:
+    """Service world (the after-sales share): category = first folder below the root (Documentation,
+    Modernisations, Parts...), section = the folder below it, language from the file name as in the manual."""
+    out = compute_marketing(path, root)
+    if not out:
+        return {}
+    parts = [p for p in os.path.relpath(path, root).replace("/", "\\").split("\\") if p and p != "."]
+    if len(parts) > 2:
+        out["section"] = parts[1]
+    tags = _LANGUAGE.findall(os.path.splitext(parts[-1])[0])
+    if tags:
+        out["language"] = tags[-1]
+    return out
+
+
 # Offers world: kinds of document by folder name (folded) and by file-name words, first match wins.
 _OFFER_FOLDER_KINDS = {"specification": "specification", "specifications": "specification",
                        "cahier des charges": "specification", "mail": "mail", "mails": "mail",
@@ -318,12 +333,14 @@ def compute_engineering(path: str, root: str) -> dict:
 
 
 RULES = {"projects": compute, "marketing": compute_marketing, "documentation": compute_documentation,
-         "offers": compute_offers, "engineering": compute_engineering}
+         "offers": compute_offers, "engineering": compute_engineering,
+         "service": compute_service}
 # offers 2: the archive client by its position under the country folder; 3: the offer's own file wherever it lies;
 # 4: a version after a dash in the file name ('B-250306-V2.doc'); 5: PRJ-YYYY-NNNNN project numbers;
 # 6: archive offers numbered by a date in the folder name ('<date>@<client>').
 # engineering 2: the section only; the discipline (category) is written by labelling.py.
-PROFILE_VERSIONS = {"marketing": MARKETING_FACETS_VERSION, "documentation": 1, "offers": 6, "engineering": 2}
+PROFILE_VERSIONS = {"marketing": MARKETING_FACETS_VERSION, "documentation": 1, "offers": 6, "engineering": 2,
+                    "service": 1}
 
 
 def _version(profile: str) -> str:

@@ -94,7 +94,7 @@ def test_every_search_tool_has_the_pictures_option_and_the_note(tmp_path, make_c
     from dmx_docs.server import PICTURES_NOTE, build_server, instructions_for
 
     cfg, _ = setup(tmp_path, make_cfg)
-    for profile in ("projects", "marketing", "documentation", "none"):
+    for profile in ("projects", "marketing", "documentation", "service", "none"):
         cfg.profile = profile
 
         async def run():
