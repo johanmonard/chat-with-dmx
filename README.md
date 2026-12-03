@@ -255,6 +255,22 @@ U:\DMX-RAG\
   logs\            one log per run (the offers world's runs log to worlds\offers\logs\)
 ```
 
+**New indexing machine** (e.g. a free GPU workstation), in a normal PowerShell window, not as administrator:
+
+1. Map the network drives, then check that the launchers show (if not: sign out and in again, so the
+   session gets the rights of the share; if still refused, ask IT for rights on the share):
+   ```powershell
+   net use Y: \\DMX-FS01\RAG_ClaudeAI /persistent:yes
+   net use O: \\DMX-FS01.rotzingerag.local\Daten$\RMA_ORG /persistent:yes
+   dir "\\DMX-FS01\RAG_ClaudeAI\DMX-RAG"
+   ```
+   The worlds' roots and the launchers use UNC paths, so the letters are for browsing; the account
+   must still be able to read every indexed folder (an unreadable folder stays out of the world).
+2. `nvidia-smi`: an NVIDIA card whose driver supports CUDA 12 or later, otherwise embeddings run on the CPU.
+3. Word, PowerPoint (or LibreOffice) for `.doc` / `.ppt`, OneNote desktop for `.one`; without them those files are skipped.
+4. Launcher 1 (`1 - Setup this machine.cmd`): Python, the app, the GPU runtime, models and OCR files in `C:\dmx-rag`.
+5. Launcher 7 with the world as argument, e.g. `"7 - Update a world (index + embeddings).cmd" service`.
+
 * Every launcher asks for the world (Enter = projects); from a cmd prompt give it as first
   argument, e.g. `"7 - Update a world (index + embeddings).cmd" marketing`.
 * Worlds with `access = "acl"`: `dmx.ps1 permissions -World <name>` (launcher 8 does every such world)
