@@ -137,7 +137,8 @@ function Install-Env {
     if (Test-Gpu) {
         # onnxruntime-gpu >= 1.28 is built for CUDA 13 (driver R580+); 1.26 is the last CUDA 12 build.
         $smi = (nvidia-smi | Out-String)
-        $cuda = if ($smi -match 'CUDA Version:\s*(\d+)') { [int]$Matches[1] } else { 0 }
+        # 'CUDA Version: 12.4' (older drivers) or 'CUDA UMD Version: 13.5' (R600 and later)
+        $cuda = if ($smi -match 'CUDA (?:UMD )?Version:\s*(\d+)') { [int]$Matches[1] } else { 0 }
         $ort = switch ($cuda) { { $_ -ge 13 } { 'onnxruntime-gpu[cuda,cudnn]' } 12 { 'onnxruntime-gpu[cuda,cudnn]==1.26.*' } default { $null } }
         if ($ort) {
             Say "NVIDIA GPU found (driver supports CUDA $cuda): installing $ort ..."
