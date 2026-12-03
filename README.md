@@ -257,10 +257,12 @@ U:\DMX-RAG\
 
 **New indexing machine** (e.g. a free GPU workstation), in a normal PowerShell window, not as administrator:
 
-1. Map the network drives, then check that the launchers show (if not: sign out and in again, so the
-   session gets the rights of the share; if still refused, ask IT for rights on the share):
+1. Map the network drives, then check that the launchers show. The shared folder is opened with the
+   service account `dmx.datahub` (`/user:` asks for its password; personal accounts are refused). Windows
+   keeps one account per server name: `DMX-FS01` (short) for the shared folder, `DMX-FS01.rotzingerag.local`
+   (full) for the documents, which are read with the account that is signed in.
    ```powershell
-   net use Y: \\DMX-FS01\RAG_ClaudeAI /persistent:yes
+   net use Y: \\DMX-FS01\RAG_ClaudeAI /user:ROTZINGERAG\dmx.datahub * /persistent:yes
    net use O: \\DMX-FS01.rotzingerag.local\Daten$\RMA_ORG /persistent:yes
    dir "\\DMX-FS01\RAG_ClaudeAI\DMX-RAG"
    ```
