@@ -30,7 +30,9 @@ import inspect
 import json
 import logging
 import os
+import queue
 import sqlite3
+import threading
 import time
 import tomllib
 import typing
@@ -65,6 +67,9 @@ BUSY = "The server is busy, try again in a minute."
 NO_MEMORY = "not enough memory"
 UPDATING = "This world is being updated, try again in a few minutes."
 PAUSE_WAIT_SECONDS = 120.0   # how long a pause waits for the running calls of the world
+WARM_BLOCK_BYTES = 16 * 1024 * 1024  # the cache warmer reads this much at a time
+WARM_STOP_SECONDS = 30.0     # how long a pause waits for the cache warmer to close the world's files
+WARM_MARGIN_BYTES = 2 * 1024 ** 3  # memory the cache warmer leaves free
 MAX_PAUSE_SECONDS = 4 * 3600.0  # a world paused longer reopens by itself (an update that never resumed it)
 ADMIN_HEADER = "x-dmx-admin"   # a custom header: a browser cannot send it cross-origin without a preflight
 GB = 1024 ** 3
@@ -212,6 +217,8 @@ class World:
         self.paused = False   # the nightly update is replacing the world's files
         self.paused_at = 0.0  # monotonic time of the pause
         self.running = 0      # calls of this world past the checks, not yet finished (event loop only)
+        self.warming = False  # the cache warmer is reading this world's files (its own thread)
+        self.warmer: CacheWarmer | None = None
         self.tools = DocTools(cfg, NO_RIGHTS)
 
     def load_vectors(self) -> None:
@@ -237,6 +244,10 @@ class World:
         deadline = time.monotonic() + (PAUSE_WAIT_SECONDS if wait is None else wait)
         while self.running > 0 and time.monotonic() < deadline:
             await anyio.sleep(0.05)
+        # The warmer stops within one block once it sees `paused`: its open files would block their replacement.
+        warm_deadline = time.monotonic() + WARM_STOP_SECONDS
+        while self.warming and time.monotonic() < warm_deadline:
+            await anyio.sleep(0.05)
         await anyio.to_thread.run_sync(self.tools.searcher.vectors.release)
         log.info("World %s paused (%d calls still running)", self.name, self.running)
         return self.running
@@ -246,6 +257,8 @@ class World:
         if self.refusal is None:
             await anyio.to_thread.run_sync(self.load_vectors)
         self.paused = False
+        if self.warmer is not None and self.refusal is None:
+            self.warmer.add(self)   # the new files are not in the cache yet
         log.info("World %s resumed", self.name)
 
     def registrar(self, mcp):
@@ -363,6 +376,94 @@ def vector_file_bytes(cfg: Config) -> int:
     except (sqlite3.Error, OSError):
         return 0
     return n * ((len(first[0]) if first else 0) + 8)
+
+
+def warm_files(cfg: Config) -> list[Path]:
+    """The files a search of the world reads from disk, biggest first: its database (and WAL) and the
+    vector caches (memory-mapped). The faiss index file is not one: faiss reads it into memory."""
+    d = cfg.world_dir
+    files = [cfg.db_path, cfg.db_path.with_name(cfg.db_path.name + "-wal"), *d.glob("vec_*.npy")]
+    found = []
+    for p in files:
+        try:
+            if p.is_file():
+                found.append((p.stat().st_size, p))
+        except OSError:
+            pass
+    return [p for _, p in sorted(found, key=lambda e: -e[0])]
+
+
+class CacheWarmer:
+    """Reads each world's files once, start to end, in its own thread, so that Windows keeps them in its file
+    cache: searches then read memory instead of the disk. One world at a time, in the order given; a world is
+    left (and its files closed) as soon as it is paused for its update, and taken again when it resumes."""
+
+    def __init__(self, free_memory: Callable[[], int | None] = None):
+        self._todo: queue.Queue = queue.Queue()
+        self._free_memory = free_memory or free_memory_bytes
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None   # runs while there is work, then ends
+        self._stopped = False
+
+    def add(self, world: World) -> None:
+        with self._lock:
+            if self._stopped:
+                return
+            self._todo.put(world)
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._run, name="dmx-cache-warmer", daemon=True)
+                self._thread.start()
+
+    def stop(self) -> None:
+        """The server stops: the world being read is left at the next block, nothing more is read."""
+        with self._lock:
+            self._stopped = True
+
+    def _run(self) -> None:
+        while True:
+            with self._lock:
+                try:
+                    world = None if self._stopped else self._todo.get_nowait()
+                except queue.Empty:
+                    world = None
+                if world is None:
+                    self._thread = None
+                    return
+            try:
+                self.warm(world)
+            except Exception as e:  # noqa: BLE001  (never stops the server)
+                log.warning("World %s: cache warming failed: %s: %s", world.name, type(e).__name__, e)
+
+    def warm(self, world: World) -> int:
+        """Read the world's files; returns the bytes read. Stops when the world is paused."""
+        world.warming = True   # set before `paused` is read: pause() waits for it
+        leave = lambda: world.paused or self._stopped   # noqa: E731
+        try:
+            if leave():
+                return 0
+            started, total = time.monotonic(), 0
+            for path in warm_files(world.cfg):
+                size = path.stat().st_size
+                free = self._free_memory()
+                if free is not None and size + WARM_MARGIN_BYTES > free:
+                    log.info("World %s: %s not read into the file cache (%.1f GB, %.1f GB of memory free)",
+                             world.name, path.name, size / GB, free / GB)
+                    continue
+                with open(path, "rb", buffering=0) as f:
+                    while not leave():
+                        block = f.read(WARM_BLOCK_BYTES)
+                        if not block:
+                            break
+                        total += len(block)
+                if leave():
+                    log.info("World %s: cache warming stopped (%s)", world.name,
+                             "server stopping" if self._stopped else "paused for its update")
+                    return total
+            log.info("World %s: %.1f GB read into the file cache in %.0f s", world.name, total / GB,
+                     time.monotonic() - started)
+            return total
+        finally:
+            world.warming = False
 
 
 def world_names(config_path: Path) -> list[str]:
@@ -587,7 +688,13 @@ async def serve(config_path: Path, worlds: list[str] | None = None, *,
         await conn.send_line(whoami_answer(conn.caller, not_served))
 
     stop_admin = await _start_admin(build_admin_app(served), first.central_admin_port)
+    warmer = CacheWarmer() if first.central_warm_cache else None
     try:
+        if warmer is not None:   # in the background: the worlds answer meanwhile, from the disk
+            for world in served.values():
+                if world.refusal is None:
+                    world.warmer = warmer
+                    warmer.add(world)
         async with anyio.create_task_group() as tg:
             for name, mcp in servers.items():
                 await tg.start(functools.partial(serve_pipe, pipe_prefix + name,
@@ -605,5 +712,7 @@ async def serve(config_path: Path, worlds: list[str] | None = None, *,
             raise group.exceptions[0] from None
         raise
     finally:
+        if warmer is not None:
+            warmer.stop()
         with anyio.CancelScope(shield=True):
             await stop_admin()

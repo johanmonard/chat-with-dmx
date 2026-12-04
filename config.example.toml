@@ -156,6 +156,9 @@ max_read_chars = 40000
 # caller_cache_seconds = 300   # signed-in callers and their per-world access are kept this long
 # max_connections = 50         # open connections per world (one per person's Claude Desktop); more: busy
 # first_line_seconds = 30      # a connection that sends nothing for this long is closed
+# warm_cache = true            # at start (and after a world's update) read each world's database and vector
+#                              # caches once, in the background, so Windows keeps them in memory: on a slow
+#                              # disk, searches then read RAM. Needs free memory about the size of the databases.
 
 # Vector search in very large worlds: from ivf_min_rows vectors a faiss IVF index is used instead of the
 # exact search (the values below are the defaults). Without faiss the exact search goes on.

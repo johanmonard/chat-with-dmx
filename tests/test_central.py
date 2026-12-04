@@ -719,6 +719,81 @@ def test_vector_file_bytes_counts_the_current_vector_files(two_worlds):
     assert files and central.vector_file_bytes(cfg) == sum(f.stat().st_size for f in files)
 
 
+def _world_with_vectors(two_worlds):
+    cfg = load_config(two_worlds, world="projects")
+    world = central.World(cfg)
+    world.load_vectors()   # writes this version's .npy caches
+    return cfg, world
+
+
+def test_the_cache_warmer_reads_the_database_and_the_vector_caches(two_worlds):
+    cfg, world = _world_with_vectors(two_worlds)
+    files = central.warm_files(cfg)
+    assert files[0] == cfg.db_path or files[0].suffix == ".npy"
+    assert cfg.db_path in files and any(p.name.startswith("vec_") for p in files)
+    assert not any(p.suffix == ".faiss" or "prev" in p.name for p in files)
+    sizes = [p.stat().st_size for p in files]
+    assert sizes == sorted(sizes, reverse=True)
+    warmer = central.CacheWarmer(free_memory=lambda: None)
+    assert warmer.warm(world) == sum(sizes) and not world.warming
+
+
+def test_the_cache_warmer_skips_a_file_bigger_than_the_free_memory(two_worlds):
+    cfg, world = _world_with_vectors(two_worlds)
+    small = min(p.stat().st_size for p in central.warm_files(cfg))
+    warmer = central.CacheWarmer(free_memory=lambda: central.WARM_MARGIN_BYTES + small)
+    assert warmer.warm(world) == sum(s for s in (p.stat().st_size for p in central.warm_files(cfg)) if s <= small)
+
+
+def test_the_cache_warmer_leaves_a_paused_world(two_worlds, monkeypatch):
+    cfg, world = _world_with_vectors(two_worlds)
+    monkeypatch.setattr(central, "WARM_BLOCK_BYTES", 1024)
+    reads = []
+    real_open = open
+
+    def counting_open(path, *a, **kw):
+        f = real_open(path, *a, **kw)
+        real_read = f.read
+
+        def read(n):
+            reads.append(n)
+            if len(reads) == 2:
+                world.paused = True   # the update pauses the world while its files are read
+            return real_read(n)
+
+        return type("F", (), {"read": staticmethod(read), "__enter__": lambda s: s,
+                              "__exit__": lambda s, *e: f.close()})()
+
+    monkeypatch.setattr("builtins.open", counting_open)
+    warmer = central.CacheWarmer(free_memory=lambda: None)
+    assert warmer.warm(world) == 2 * 1024 and len(reads) == 2 and not world.warming
+    reads.clear()
+    assert warmer.warm(world) == 0 and reads == []   # still paused: nothing is opened
+
+
+def test_serve_all_warms_every_world_and_again_after_an_update(central_pipes, monkeypatch):
+    warmed = []
+    monkeypatch.setattr(central.CacheWarmer, "warm", lambda self, world: warmed.append(world.name) or 0)
+    srv = central_pipes()
+    deadline = time.monotonic() + 10
+    while len(warmed) < 2 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert sorted(warmed) == ["marketing", "projects"]
+    srv.admin("projects", "pause")
+    srv.admin("projects", "resume")
+    while len(warmed) < 3 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert warmed[2:] == ["projects"]
+
+
+def test_warm_cache_can_be_turned_off(two_worlds, monkeypatch):
+    write_config(two_worlds.parent, "warm_cache = false")
+    assert load_config(two_worlds, world="projects").central_warm_cache is False
+    monkeypatch.setattr(central.CacheWarmer, "add", lambda self, world: pytest.fail("warmed"))
+    with serving(two_worlds, monkeypatch=monkeypatch) as srv:
+        assert srv.worlds["projects"].warmer is None
+
+
 def test_only_the_chosen_worlds_are_served(central_pipes):
     import pywintypes
 

@@ -101,6 +101,7 @@ class Config:
     central_caller_cache_seconds: float = 300  # signed-in callers and their per-world Access kept this long
     central_max_connections: int = 50         # open connections per world; one more finds the server busy
     central_first_line_seconds: float = 30    # a connection that sends nothing this long is closed
+    central_warm_cache: bool = True           # read each world's database once at start: searches then hit RAM
 
     def __post_init__(self) -> None:
         self.extensions = [e.lower() if e.startswith(".") else "." + e.lower() for e in self.extensions]
@@ -319,6 +320,10 @@ def load_config(path: str | os.PathLike, world: str | None = None) -> Config:
                             ("first_line_seconds", "central_first_line_seconds", float)):
         if key in cen:
             kwargs[attr] = kind(cen[key])
+    if "warm_cache" in cen:
+        if not isinstance(cen["warm_cache"], bool):
+            raise ValueError(f"{path}: [central] warm_cache must be true or false")
+        kwargs["central_warm_cache"] = cen["warm_cache"]
     old = [key for key in OLD_CENTRAL_KEYS if key in cen]
     if old and (str(path), tuple(old)) not in _warned:
         _warned.add((str(path), tuple(old)))
