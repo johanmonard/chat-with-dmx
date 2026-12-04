@@ -432,9 +432,10 @@ Settings go in a `[central]` table of `config.toml` (all optional): `max_connect
 `first_line_seconds` (30: a connection that sends nothing for this long is closed), `admin_port` (8766: the
 loopback port `dmx.ps1 pull` uses to pause and resume a world), `workers` (4), `busy_seconds` (30: a call that
 waits longer for a worker gets "busy"), `caller_cache_seconds` (300: after this long a connection is signed
-in again, on the same pipe, before its next tool call) and `warm_cache` (true: at start and after each world's
-update, each world's database and vector caches are read once in the background so that Windows keeps them in
-its file cache; on a slow disk, searches then read memory. A file bigger than the free memory, less 2 GB, is
+in again, on the same pipe, before its next tool call) and `warm_cache` (true: each world's database and vector
+caches are read once in long reads so that Windows keeps them in its file cache, before the world is opened at
+start and in the background after each world's update; on a disk that is slow for scattered reads, the opening
+and the searches then read memory. A file bigger than the free memory, less 2 GB, is
 left out). The old keys `port`, `certfile` and `keyfile` are ignored
 with a warning. `config.example.toml` shows them, with the `[search]` settings `ivf_min_rows`, `ivf_lists` and
 `ivf_nprobe`.

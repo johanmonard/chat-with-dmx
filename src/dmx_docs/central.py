@@ -437,33 +437,40 @@ class CacheWarmer:
     def warm(self, world: World) -> int:
         """Read the world's files; returns the bytes read. Stops when the world is paused."""
         world.warming = True   # set before `paused` is read: pause() waits for it
-        leave = lambda: world.paused or self._stopped   # noqa: E731
         try:
-            if leave():
-                return 0
-            started, total = time.monotonic(), 0
-            for path in warm_files(world.cfg):
-                size = path.stat().st_size
-                free = self._free_memory()
-                if free is not None and size + WARM_MARGIN_BYTES > free:
-                    log.info("World %s: %s not read into the file cache (%.1f GB, %.1f GB of memory free)",
-                             world.name, path.name, size / GB, free / GB)
-                    continue
-                with open(path, "rb", buffering=0) as f:
-                    while not leave():
-                        block = f.read(WARM_BLOCK_BYTES)
-                        if not block:
-                            break
-                        total += len(block)
-                if leave():
-                    log.info("World %s: cache warming stopped (%s)", world.name,
-                             "server stopping" if self._stopped else "paused for its update")
-                    return total
-            log.info("World %s: %.1f GB read into the file cache in %.0f s", world.name, total / GB,
-                     time.monotonic() - started)
-            return total
+            return read_into_cache(world.name, world.cfg, lambda: world.paused or self._stopped,
+                                   self._free_memory, "server stopping" if self._stopped else "paused for its update")
         finally:
             world.warming = False
+
+
+def read_into_cache(name: str, cfg: Config, leave: Callable[[], bool] = lambda: False,
+                    free_memory: Callable[[], int | None] = None, why: str = "") -> int:
+    """Read the world's files (warm_files) start to end in big blocks, so that Windows keeps them in its file
+    cache: on a disk that is fast for long reads and slow for scattered small ones (the VM's), the scattered
+    reads of the opening and of searches then come from memory. Returns the bytes read; stops when leave()."""
+    free_memory = free_memory or free_memory_bytes
+    if leave():
+        return 0
+    started, total = time.monotonic(), 0
+    for path in warm_files(cfg):
+        size = path.stat().st_size
+        free = free_memory()
+        if free is not None and size + WARM_MARGIN_BYTES > free:
+            log.info("World %s: %s not read into the file cache (%.1f GB, %.1f GB of memory free)",
+                     name, path.name, size / GB, free / GB)
+            continue
+        with open(path, "rb", buffering=0) as f:
+            while not leave():
+                block = f.read(WARM_BLOCK_BYTES)
+                if not block:
+                    break
+                total += len(block)
+        if leave():
+            log.info("World %s: cache warming stopped (%s)", name, why or "stopped")
+            return total
+    log.info("World %s: %.1f GB read into the file cache in %.0f s", name, total / GB, time.monotonic() - started)
+    return total
 
 
 def world_names(config_path: Path) -> list[str]:
@@ -561,6 +568,13 @@ def build_worlds(config_path: Path, worlds: list[str] | None = None) -> tuple[di
     from .server import build_server
 
     for cfg in cfgs:
+        if first.central_warm_cache:
+            # Before the opening: right after a reboot the opening's own queries are scattered reads, which
+            # take hours on the VM's disk; one long read of the files takes about a minute per 10 GB.
+            try:
+                read_into_cache(cfg.world, cfg)
+            except OSError as e:
+                log.warning("World %s: not read into the file cache: %s", cfg.world, e)
         sources.refresh(cfg)  # root/excluded folders are managed on the configuration page
         need, free = vector_file_bytes(cfg) + GB, free_memory_bytes()
         refusal = None
@@ -690,11 +704,10 @@ async def serve(config_path: Path, worlds: list[str] | None = None, *,
     stop_admin = await _start_admin(build_admin_app(served), first.central_admin_port)
     warmer = CacheWarmer() if first.central_warm_cache else None
     try:
-        if warmer is not None:   # in the background: the worlds answer meanwhile, from the disk
+        if warmer is not None:   # read already by build_worlds; again after each world's update (resume)
             for world in served.values():
                 if world.refusal is None:
                     world.warmer = warmer
-                    warmer.add(world)
         async with anyio.create_task_group() as tg:
             for name, mcp in servers.items():
                 await tg.start(functools.partial(serve_pipe, pipe_prefix + name,

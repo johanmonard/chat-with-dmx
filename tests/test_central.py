@@ -771,25 +771,30 @@ def test_the_cache_warmer_leaves_a_paused_world(two_worlds, monkeypatch):
     assert warmer.warm(world) == 0 and reads == []   # still paused: nothing is opened
 
 
-def test_serve_all_warms_every_world_and_again_after_an_update(central_pipes, monkeypatch):
-    warmed = []
-    monkeypatch.setattr(central.CacheWarmer, "warm", lambda self, world: warmed.append(world.name) or 0)
+def test_serve_all_reads_every_world_before_opening_it_and_again_after_an_update(central_pipes, monkeypatch):
+    order, warmed = [], []
+    real_read, real_refresh = central.read_into_cache, central.sources.refresh
+    monkeypatch.setattr(central, "read_into_cache", lambda name, cfg, *a, **k: order.append(("read", name))
+                        or real_read(name, cfg, *a, **k))
+    monkeypatch.setattr(central.sources, "refresh", lambda cfg: order.append(("open", cfg.world)) or real_refresh(cfg))
     srv = central_pipes()
-    deadline = time.monotonic() + 10
-    while len(warmed) < 2 and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert sorted(warmed) == ["marketing", "projects"]
+    for name in ("projects", "marketing"):
+        assert order.index(("read", name)) < order.index(("open", name)), order
+    assert order.index(("open", "projects")) < order.index(("read", "marketing")), order
+    monkeypatch.setattr(central.CacheWarmer, "warm", lambda self, world: warmed.append(world.name) or 0)
     srv.admin("projects", "pause")
     srv.admin("projects", "resume")
-    while len(warmed) < 3 and time.monotonic() < deadline:
+    deadline = time.monotonic() + 10
+    while not warmed and time.monotonic() < deadline:
         time.sleep(0.02)
-    assert warmed[2:] == ["projects"]
+    assert warmed == ["projects"]
 
 
 def test_warm_cache_can_be_turned_off(two_worlds, monkeypatch):
     write_config(two_worlds.parent, "warm_cache = false")
     assert load_config(two_worlds, world="projects").central_warm_cache is False
     monkeypatch.setattr(central.CacheWarmer, "add", lambda self, world: pytest.fail("warmed"))
+    monkeypatch.setattr(central, "read_into_cache", lambda *a, **k: pytest.fail("read"))
     with serving(two_worlds, monkeypatch=monkeypatch) as srv:
         assert srv.worlds["projects"].warmer is None
 
