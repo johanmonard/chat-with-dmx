@@ -27,6 +27,9 @@ MAX_VISIBLE = 500
 MAX_KEYWORDS = 12
 MAX_KEYWORD_CHARS = 40
 NUM_PREDICT = 2048             # answer tokens of chat_json
+# Answer tokens of one picture: a full answer (1000 + 500 characters and 12 keywords) is about 700 tokens; an
+# answer that runs on without end is cut here (invalid JSON: an error, tried once more) instead of at the time limit.
+IMAGE_NUM_PREDICT = 1200
 MIN_CTX, MAX_CTX = 8192, 16384  # context window of chat_json, between these by prompt length
 
 SCHEMA = {
@@ -183,7 +186,7 @@ def chat_json(url: str, model: str, prompt: str, timeout: float) -> dict:
 def describe_image(url: str, model: str, image: bytes, context: str, timeout: float) -> Description:
     """One picture described by the model. Raises VisionError (timeout=True for a timeout)."""
     body = {"model": model, "stream": False, "think": False, "format": SCHEMA, "keep_alive": "10m",
-            "options": {"temperature": 0, "num_ctx": 8192},
+            "options": {"temperature": 0, "num_ctx": 8192, "num_predict": IMAGE_NUM_PREDICT},
             "messages": [{"role": "system", "content": SYSTEM_PROMPT},
                          {"role": "user", "content": f"Contexte :\n{context}\n\nDécris l'image.",
                           "images": [base64.b64encode(image).decode("ascii")]}]}

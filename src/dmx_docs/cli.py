@@ -117,6 +117,11 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("describe", help="describe pictures with the local vision model (Ollama); run before embed")
     p.add_argument("--max-minutes", type=float, help="stop after this many minutes (resume later)")
     p.add_argument("--retry", action="store_true", help="describe again the pictures that failed or timed out")
+    p.add_argument("--shard", metavar="K/N", help="only part K of N of the documents (by id), to share the work "
+                                                  "between N machines, each on its own copy of the index")
+    p.add_argument("--import", dest="import_from", metavar="INDEX", action="append",
+                   help="copy the picture descriptions of another copy of this world's index (made with --shard "
+                        "on another machine) into this one, then stop; the next describe reuses them")
     p.add_argument("--compare", metavar="MODELS",
                    help="comma-separated Ollama models: describe a sample with each and write a side-by-side "
                         "HTML page (the index is not changed)")
@@ -238,10 +243,23 @@ def main(argv: list[str] | None = None) -> None:
             run_compare(cfg, [m.strip() for m in args.compare.split(",") if m.strip()], sample=args.sample,
                         out_dir=args.out)
             return
-        from .describe import run_describe
+        from .describe import import_descriptions, parse_shard, run_describe
+        if args.import_from:
+            from . import store
+            con = store.connect(cfg.db_path)
+            try:
+                for other in args.import_from:
+                    print(f"{import_descriptions(con, cfg, other)} picture descriptions imported from {other}")
+            finally:
+                con.close()
+            return
+        try:
+            shard = parse_shard(args.shard)
+        except ValueError as e:
+            parser.error(str(e))
         _setup_logging(cfg, "describe")
         try:
-            run_describe(cfg, max_minutes=args.max_minutes, retry=args.retry)
+            run_describe(cfg, max_minutes=args.max_minutes, retry=args.retry, shard=shard)
         except KeyboardInterrupt:
             print("Stopped. Run `dmx-docs describe` again to continue.")
             sys.exit(130)

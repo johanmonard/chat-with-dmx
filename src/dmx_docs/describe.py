@@ -56,10 +56,52 @@ def prep_options(cfg) -> dict:
             "ocr_on": ocr.unavailable(cfg) is None}
 
 
-def candidates(con, cfg, retry: bool = False) -> list[int]:
+def parse_shard(text: str | None) -> tuple[int, int] | None:
+    """'2/3' -> (2, 3): the second of three parts of the documents (by document id). ValueError if malformed."""
+    if not text:
+        return None
+    try:
+        k, n = (int(x) for x in text.split("/"))
+    except ValueError:
+        raise ValueError(f"--shard {text!r}: write K/N, e.g. 2/3") from None
+    if not 1 <= k <= n:
+        raise ValueError(f"--shard {text!r}: K must be between 1 and N")
+    return k, n
+
+
+def candidates(con, cfg, retry: bool = False, shard: tuple[int, int] | None = None) -> list[int]:
     """Documents to handle: never handled with this model and DESCRIBE_VERSION, or (retry) with
     occurrences that failed or timed out. Word, PowerPoint and Markdown files without text
-    ('empty') are included: a cover page or a diagram is all pictures."""
+    ('empty') are included: a cover page or a diagram is all pictures. shard (k, n): only the documents
+    whose id % n == k - 1, so that n machines can share the work (import_descriptions joins it again)."""
+    ids = _candidates(con, cfg, retry)
+    if shard:
+        k, n = shard
+        ids = [i for i in ids if i % n == k - 1]
+    return ids
+
+
+def import_descriptions(con, cfg, other_db) -> int:
+    """Copy the picture descriptions another machine made (its copy of this world's index, run with --shard)
+    into this index's cache: same model and DESCRIBE_VERSION only, existing rows kept. The next describe then
+    reuses them without calling the model. Returns how many were added."""
+    if not os.path.isfile(other_db):
+        raise FileNotFoundError(other_db)   # ATTACH would create an empty database
+    before = con.execute("SELECT count(*) FROM picture_cache").fetchone()[0]
+    con.execute("ATTACH DATABASE ? AS other", (str(other_db),))   # only read
+    try:
+        con.execute("""INSERT OR IGNORE INTO picture_cache(sha1, model, version, type, description, visible_text,
+                       keywords, seconds, created_at)
+                       SELECT sha1, model, version, type, description, visible_text, keywords, seconds, created_at
+                       FROM other.picture_cache WHERE model = ? AND version = ?""",
+                    (cfg.vision_model, vision.DESCRIBE_VERSION))
+        con.commit()
+    finally:
+        con.execute("DETACH DATABASE other")
+    return con.execute("SELECT count(*) FROM picture_cache").fetchone()[0] - before
+
+
+def _candidates(con, cfg, retry: bool = False) -> list[int]:
     marks = ",".join("?" * len(DOC_EXTS))
     empty = ",".join("?" * len(EMPTY_WITH_PICTURES))
     ids = [r[0] for r in con.execute(
@@ -240,7 +282,8 @@ def _prepare_alone(job: dict, options: dict) -> list[Prepared] | str:
         _terminate_pool(solo)
 
 
-def run_describe(cfg, max_minutes: float | None = None, retry: bool = False, progress=print) -> DescribeStats:
+def run_describe(cfg, max_minutes: float | None = None, retry: bool = False, progress=print,
+                 shard: tuple[int, int] | None = None) -> DescribeStats:
     from .indexer import _MP, _terminate_pool
 
     stats = DescribeStats()
@@ -251,7 +294,9 @@ def run_describe(cfg, max_minutes: float | None = None, retry: bool = False, pro
         return stats
     con = store.connect(cfg.db_path)
     con.isolation_level = None  # explicit transactions: one per document, one per new description
-    queue = candidates(con, cfg, retry)
+    queue = candidates(con, cfg, retry, shard)
+    if shard:
+        progress(f"Part {shard[0]} of {shard[1]} of the documents.")
     if not queue:
         progress("No picture to describe.")
         con.close()

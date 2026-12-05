@@ -363,3 +363,56 @@ def test_describe_does_not_hide_scanned_pages_from_ocr(tmp_path, make_cfg, fake_
     finally:
         con.close()
     assert rows(cfg, "SELECT count(*) FROM picture_docs")[0][0] == 0      # examined again with the OCR text
+
+
+def test_parse_shard():
+    assert describe.parse_shard(None) is None and describe.parse_shard("2/3") == (2, 3)
+    for bad in ("3/2", "0/2", "a/b", "2"):
+        with pytest.raises(ValueError):
+            describe.parse_shard(bad)
+
+
+def test_two_machines_share_the_work_and_the_main_copy_reuses_it(world, fake_ollama, tmp_path):
+    import shutil
+    from dataclasses import replace
+    cfg, _ = world
+    con = store.connect(cfg.db_path)
+    all_ids = describe.candidates(con, cfg)
+    halves = [describe.candidates(con, cfg, shard=(k, 2)) for k in (1, 2)]
+    con.close()
+    assert sorted(halves[0] + halves[1]) == sorted(all_ids) and not set(halves[0]) & set(halves[1])
+    # the second machine: its own copy of the index (another data folder), part 2 of 2
+    other = replace(cfg, data_dir=tmp_path / "other-machine")
+    shutil.copytree(cfg.world_dir, other.world_dir)
+    describe.run_describe(other, progress=quiet, shard=(2, 2))
+    calls_other = len(fake_ollama.calls)
+    describe.run_describe(cfg, progress=quiet, shard=(1, 2))
+    calls_both = len(fake_ollama.calls)
+    assert calls_other >= 1 and calls_both > calls_other
+    con = store.connect(cfg.db_path)
+    try:
+        assert describe.import_descriptions(con, cfg, other.db_path) >= 1
+        assert describe.import_descriptions(con, cfg, other.db_path) == 0   # nothing twice
+    finally:
+        con.close()
+    stats = describe.run_describe(cfg, progress=quiet)   # the other half, from the imported descriptions
+    assert len(fake_ollama.calls) == calls_both and stats.described == 0
+    assert len(rows(cfg, "SELECT * FROM picture_docs")) == 4
+    assert "Paloma_4R.png" in DocTools(cfg).search("ventouses", mode="keyword")
+
+
+def test_import_refuses_a_missing_file(world, tmp_path):
+    cfg, _ = world
+    con = store.connect(cfg.db_path)
+    try:
+        with pytest.raises(FileNotFoundError):
+            describe.import_descriptions(con, cfg, tmp_path / "nope.sqlite3")
+    finally:
+        con.close()
+    assert not (tmp_path / "nope.sqlite3").exists()
+
+
+def test_a_picture_answer_is_capped(world, fake_ollama):
+    cfg, _ = world
+    describe.run_describe(cfg, progress=quiet)
+    assert all(c["options"]["num_predict"] == vision.IMAGE_NUM_PREDICT for c in fake_ollama.calls)
